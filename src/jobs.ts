@@ -8,7 +8,7 @@ import {
 import type { PauseReason } from "./jobs-store.js";
 import { createBrakeGate, type BrakeGate } from "./brake-gate.js";
 import { getHostBrake, isHostBrakeEnabled, ThreadBudget, type JobPriority } from "./host-brake.js";
-import { getLocalModelThreads, isLocalModelLoaded, reloadLocalModel } from "./local-embedder.js";
+import { indexingModelThreads, reloadIndexingModel } from "./embed-worker-client.js";
 import { resolveIndexThreads } from "./util/ort-thread-cap.js";
 import { classifyLocalLoadError } from "./onboarding/validate-provider.js";
 import type { IndexMode, JobState, SourceTask } from "./types.js";
@@ -48,8 +48,8 @@ function createJobGate(jobId: string, priority: JobPriority, brakeOn: boolean): 
       pause: (reason) => { pauseJob(jobId, reason); },
       resume: () => { resumeJob(jobId); },
       park: _parkHandler ? () => _parkHandler!.park(jobId) : undefined,
-      loadedThreads: (modelId) => ({ loaded: isLocalModelLoaded(modelId), threads: getLocalModelThreads(modelId) }),
-      reloadThreads: reloadLocalModel,
+      loadedThreads: indexingModelThreads,
+      reloadThreads: reloadIndexingModel,
     },
   });
 }

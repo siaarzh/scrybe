@@ -5,6 +5,7 @@
  */
 import { existsSync } from "fs";
 import { join } from "path";
+import { isMainThread } from "worker_threads";
 import type { FeatureExtractionPipeline } from "@xenova/transformers";
 import { getTransformers, resolveModelCacheDir } from "./util/transformers-loader.js";
 import { resolveIndexThreads, withThreadCap } from "./util/ort-thread-cap.js";
@@ -353,18 +354,35 @@ export interface LocalBatchHooks {
   beforeMicroBatch?: () => Promise<void>;
   /** Thread count for the first load of the model. */
   initialThreads?: number;
+  /** True when the host brake governs this run; the embed worker then runs at the lowest OS priority. */
+  lowPriority?: boolean;
 }
 
-export async function embedLocalBatched(
+/** What the micro-batch planner needs from a loaded model. */
+export interface LocalModelInfo {
+  maxSeqTokens: number;
+  tokenizerTruncates: boolean;
+  threads: number | undefined;
+}
+
+/** Off when SCRYBE_EMBED_WORKER=0, and always off inside the worker itself. */
+export function isEmbedWorkerEnabled(): boolean {
+  return isMainThread && process.env["SCRYBE_EMBED_WORKER"] !== "0";
+}
+
+/**
+ * Caps, prefixes and plans `texts` into micro-batches and hands each one to `run`,
+ * awaiting `beforeMicroBatch` before every micro-batch.
+ */
+export async function embedMicroBatches(
   texts: string[],
   opts: LocalEmbedderOptions,
-  batchSize = 64,
-  onDownloadProgress?: (progress: ModelDownloadProgress) => void,
-  hooks?: LocalBatchHooks,
+  batchSize: number,
+  info: Pick<LocalModelInfo, "maxSeqTokens" | "tokenizerTruncates">,
+  run: (group: string[]) => Promise<number[][]>,
+  beforeMicroBatch?: () => Promise<void>,
 ): Promise<number[][]> {
-  if (texts.length === 0) return [];
-  const first = await getPipeline(opts.modelId, onDownloadProgress, hooks?.initialThreads);
-  const { maxSeqTokens, tokenizerTruncates } = first;
+  const { maxSeqTokens, tokenizerTruncates } = info;
   const passagePrefix = opts.prompt_template?.passage ?? "";
   const budget = resolveTokenBudget(maxSeqTokens);
   const results: number[][] = new Array(texts.length);
@@ -378,23 +396,62 @@ export async function embedLocalBatched(
     // and cost is the padded rectangle — so split into length-similar passes
     // that each stay inside the token budget rather than sending all rows at once.
     for (const group of planMicroBatches(batch, maxSeqTokens, budget)) {
-      await hooks?.beforeMicroBatch?.();
-      // A reload in the hook swaps the cached pipeline; always run the current one.
-      const extractor = (_pipelines.get(opts.modelId) ?? first).extractor;
-      const output = await extractor(group.map((k) => batch[k]!), { pooling: "mean", normalize: true });
+      await beforeMicroBatch?.();
+      const vectors = await run(group.map((k) => batch[k]!));
       for (let j = 0; j < group.length; j++) {
-        results[i + group[j]!] = toVec(output, j);
+        results[i + group[j]!] = vectors[j]!;
       }
     }
   }
   return results;
 }
 
+export async function embedLocalBatched(
+  texts: string[],
+  opts: LocalEmbedderOptions,
+  batchSize = 64,
+  onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  hooks?: LocalBatchHooks,
+): Promise<number[][]> {
+  if (texts.length === 0) return [];
+  const first = await getPipeline(opts.modelId, onDownloadProgress, hooks?.initialThreads);
+  return embedMicroBatches(texts, opts, batchSize, first, async (group) => {
+    // A reload in the hook swaps the cached pipeline; always run the current one.
+    const extractor = (_pipelines.get(opts.modelId) ?? first).extractor;
+    const output = await extractor(group, { pooling: "mean", normalize: true });
+    return group.map((_, j) => toVec(output, j));
+  }, hooks?.beforeMicroBatch);
+}
+
+/** Loads (or reuses) the model in this thread and reports what the planner needs. */
+export async function loadLocalModel(
+  modelId: string,
+  onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  threads?: number,
+): Promise<LocalModelInfo> {
+  const { maxSeqTokens, tokenizerTruncates, threads: loaded } = await getPipeline(modelId, onDownloadProgress, threads);
+  return { maxSeqTokens, tokenizerTruncates, threads: loaded };
+}
+
+/** Embeds already capped and prefixed passages with this thread's loaded model; rows are concatenated. */
+export async function runLocalModel(modelId: string, texts: string[], threads?: number): Promise<{ data: Float32Array; dims: number }> {
+  const { extractor } = await getPipeline(modelId, undefined, threads);
+  const output = await extractor(texts, { pooling: "mean", normalize: true });
+  const data = Float32Array.from(output.data as Float32Array);
+  const dims = Number((output as { dims?: number[] }).dims?.[1] ?? (texts.length > 0 ? data.length / texts.length : 0));
+  return { data, dims };
+}
+
+/** With the embed worker on, this thread's session serves search only, so it needs one thread. */
+function queryThreads(): number | undefined {
+  return isEmbedWorkerEnabled() ? 1 : undefined;
+}
+
 export async function embedLocalQuery(
   query: string,
   opts: LocalEmbedderOptions
 ): Promise<number[]> {
-  const { extractor, maxSeqTokens, tokenizerTruncates } = await getPipeline(opts.modelId);
+  const { extractor, maxSeqTokens, tokenizerTruncates } = await getPipeline(opts.modelId, undefined, queryThreads());
   const queryPrefix = opts.prompt_template?.query ?? "";
   // A single text cannot be padded by a batch-mate, but an over-long query is
   // still an unbounded string for the tokenizer to scan.
@@ -407,7 +464,7 @@ export async function embedLocalQuery(
 /** Pre-loads the model into memory. No-op if already loaded. Call at daemon startup to avoid first-batch cold start. */
 export async function warmupLocalEmbedder(opts: LocalEmbedderOptions): Promise<void> {
   if (_pipelines.has(opts.modelId)) return;
-  const { extractor } = await getPipeline(opts.modelId);
+  const { extractor } = await getPipeline(opts.modelId, undefined, queryThreads());
   // Run a single inference to fully initialise the WASM runtime
   await extractor(["warmup"], { pooling: "mean", normalize: true });
 }

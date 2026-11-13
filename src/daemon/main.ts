@@ -4,6 +4,7 @@ import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { closeDB } from "../branch-state.js";
 import { cancelAllJobs, setJobParkHandler } from "../jobs.js";
+import { shutdownEmbedWorker } from "../embed-worker-client.js";
 import { checkAndMigrate } from "../schema-version.js";
 import { VERSION, config, warnOldEnvVars, markDaemonProcess } from "../config.js";
 import { writePidfile, removePidfile } from "./pidfile.js";
@@ -238,6 +239,7 @@ async function shutdown(signal: string, opts?: {
   setClosing(true);
   stopQueue();
   cancelAllJobs();
+  try { await shutdownEmbedWorker(drainCapMs); } catch { /* non-fatal */ }
   closeDB();
 
   // Only now stop serving (review F7) — the listener stayed up, in drain mode,

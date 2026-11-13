@@ -23,6 +23,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 ### Changed
 
 - Background indexing with the local model uses at most half the CPU cores, and fewer while other programs are busy; a reindex you start yourself (`scrybe index`, the `reindex_*` and `index_ephemeral` tools) uses all cores until something else needs them.
+- With a local embedding model, indexing runs in a background thread at the lowest CPU priority, so searches stay fast while indexing. This costs one extra copy of the model in memory while indexing, released after 10 idle minutes (`SCRYBE_EMBED_WORKER_IDLE_MS`). `SCRYBE_EMBED_WORKER=0` turns it off.
 - Jobs interrupted by a daemon restart, and jobs parked for memory, are queued again when the daemon starts, picking up where the dead run stopped.
 - A reindex request that matches one already queued for the same project, source and branch is merged into it and returns that job's id, so repeated triggers no longer pile up duplicate jobs.
 - The git-fetch and ticket pollers no longer wait for a job to start, so one slow job can't stall polling for other projects.

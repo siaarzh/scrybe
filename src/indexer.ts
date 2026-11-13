@@ -505,7 +505,7 @@ export async function indexSource(
           const localModel = embConfig.provider_type === "local" ? embConfig.model : undefined;
           await gate?.beforeBatch(signal, localModel);
           const hooks = gate
-            ? { beforeMicroBatch: () => gate.beforeBatch(signal, localModel), initialThreads: localModel ? gate.initialThreads() : undefined }
+            ? { beforeMicroBatch: () => gate.beforeBatch(signal, localModel), initialThreads: localModel ? gate.initialThreads() : undefined, lowPriority: true }
             : undefined;
           embedVectors = await embedBatched(texts, embConfig, batchSize, batchDelayMs, halvingSession, dlProgressCb, hooks);
         }
