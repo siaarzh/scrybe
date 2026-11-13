@@ -675,13 +675,33 @@ export async function runCli(): Promise<void> {
     .option("--projects", "Hide daemon section, show only project registry")
     .option("-a, --all", "Show all projects (no truncation)")
     .option("--watch", "Live dashboard (requires daemon)")
-    .addHelpText("after", "\nExamples:\n  scrybe status\n  scrybe status --json\n  scrybe status -P myrepo")
-    .action(async (opts: { projectId?: string; json?: boolean; projects?: boolean; all?: boolean; watch?: boolean }) => {
+    .option("--tree <project:source>", "Show indexed and total files by folder")
+    .option("--branch <name>", "Branch for --tree (default: current HEAD)")
+    .option("--depth <number>", "Folder depth for --tree (default: 2, max: 4)")
+    .addHelpText("after", "\nExamples:\n  scrybe status\n  scrybe status --json\n  scrybe status -P myrepo\n  scrybe status --tree myrepo:code --depth 3")
+    .action(async (opts: { projectId?: string; json?: boolean; projects?: boolean; all?: boolean; watch?: boolean; tree?: string; branch?: string; depth?: string }) => {
+      const { getCoverage, getCoverageTree } = await import("./coverage.js");
+      if (opts.tree) {
+        const colon = opts.tree.indexOf(":");
+        if (colon < 1 || colon === opts.tree.length - 1) throw new Error("--tree requires project_id:source_id");
+        const projectId = opts.tree.slice(0, colon);
+        const sourceId = opts.tree.slice(colon + 1);
+        const tree = await getCoverageTree({ project_id: projectId, source_id: sourceId, branch: opts.branch, depth: opts.depth === undefined ? undefined : Number(opts.depth) });
+        if (opts.json) console.log(JSON.stringify({ coverage: getCoverage(projectId), coverage_tree: tree }, null, 2));
+        else {
+          console.log(`Coverage tree ${projectId}/${sourceId} (${opts.branch ?? "HEAD"})`);
+          for (const folder of tree.folders) console.log(`  ${folder.path}: ${folder.indexed}/${folder.total}`);
+          console.log(`Missing (${tree.missing.length}${tree.missing_truncated ? "+" : ""}):`);
+          for (const path of tree.missing) console.log(`  ${path}`);
+        }
+        return;
+      }
+      const coverage = getCoverage(opts.projectId);
       if (opts.projectId) {
         const p = getProject(opts.projectId);
         if (!p) { console.error(`Project '${opts.projectId}' not found`); process.exit(1); }
         const { getBranchesForSource: lbForSource } = { getBranchesForSource: listBranches };
-        const info = { ...p, sources: p.sources.map((s) => ({ ...s, branches_indexed: s.source_config.type === "code" ? lbForSource(opts.projectId!, s.source_id) : ["*"] })) };
+        const info = { ...p, sources: p.sources.map((s) => ({ ...s, branches_indexed: s.source_config.type === "code" ? lbForSource(opts.projectId!, s.source_id) : ["*"] })), coverage };
         console.log(JSON.stringify(info, null, 2));
         console.log(`Data dir: ${config.dataDir}`);
         return;
@@ -772,7 +792,7 @@ export async function runCli(): Promise<void> {
         const { statSync: st, existsSync: ex } = await import("fs");
         let sizeBytes = 0;
         try { if (ex(dirPath)) { const { readdirSync } = await import("fs"); for (const entry of readdirSync(dirPath, { recursive: true } as any)) { try { sizeBytes += st(join(dirPath, entry as string)).size; } catch { /* skip */ } } } } catch { /* ignore */ }
-        console.log(JSON.stringify({ schemaVersion: 1, scrybeVersion: VERSION, dataDir: { path: dirPath, sizeBytes }, daemon: daemonInfo, projects: sourceSummaries }, null, 2));
+        console.log(JSON.stringify({ schemaVersion: 1, scrybeVersion: VERSION, dataDir: { path: dirPath, sizeBytes }, daemon: daemonInfo, projects: sourceSummaries, coverage }, null, 2));
         return;
       }
       function fmtUptime(ms: number): string { const s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`; }
@@ -838,6 +858,13 @@ export async function runCli(): Promise<void> {
         }
       }
       if (hidden > 0) console.log(`  (${hidden} more — use --all)`);
+      console.log("Coverage");
+      for (const entry of coverage) {
+        const progress = entry.percent === undefined ? "" : ` ${entry.percent}%`;
+        const reason = entry.pause_reason ? ` (${entry.pause_reason})` : "";
+        const queued = entry.queued ? " [queued]" : "";
+        console.log(`  ${entry.project_id}/${entry.source_id} ${entry.branch}: ${entry.state}${progress}${reason}${queued}`);
+      }
       const anyBloated = sourceSummaries.some((p) => p.sources.some((s) => s.flags.includes("bloat")));
       const anyCorrupt = sourceSummaries.some((p) => p.sources.some((s) => s.flags.includes("corrupt")));
       const anyMigNeeded = sourceSummaries.some((p) => p.sources.some((s) => s.flags.includes("needs_migration")));

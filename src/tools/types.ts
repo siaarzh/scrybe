@@ -2,13 +2,18 @@ import type { Command } from "commander";
 
 export interface JSONSchema {
   type: string;
-  properties?: Record<string, {
-    type?: string;
-    description?: string;
-    enum?: string[];
-    items?: { type: string };
-    default?: unknown;
-  }>;
+  properties?: Record<string, JSONSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface JSONSchemaProperty {
+  type?: string;
+  description?: string;
+  enum?: string[];
+  items?: { type: string };
+  default?: unknown;
+  properties?: Record<string, JSONSchemaProperty>;
   required?: string[];
   additionalProperties?: boolean;
 }

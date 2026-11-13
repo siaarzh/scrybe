@@ -7,6 +7,7 @@
  */
 
 import type { Tool } from "./types.js";
+import { getCoverage, getCoverageTree, type CoverageEntry, type CoverageTree } from "../coverage.js";
 
 // ─── Output type ──────────────────────────────────────────────────────────────
 
@@ -39,27 +40,41 @@ export interface StatusOutput {
   config_error_message: string | null;
   /** Credential resolution error, independent of JSON and preset validity. */
   credential_error_message: string | null;
+  coverage: CoverageEntry[];
+  coverage_tree?: CoverageTree | { error: string };
+}
+
+export interface StatusInput {
+  tree?: { project_id: string; source_id: string; branch?: string; depth?: number };
 }
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
-export const statusTool: Tool<Record<string, never>, StatusOutput> = {
+export const statusTool: Tool<StatusInput, StatusOutput> = {
   spec: {
     name: "status",
     description:
       "Return a quick scrybe status snapshot: config present, daemon running, " +
-      "embedding provider/model, and API key presence. " +
-      "This is a lightweight read-only call — it does not validate credentials or run checks. " +
+      "embedding provider/model, API key presence, and index coverage by source and branch. " +
+      "The optional tree shows folder counts and missing code files. " +
+      "This read-only call does not validate credentials or run checks. " +
       "For a full health check with remediation advice, use the `doctor` tool instead.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: { tree: {
+        type: "object", description: "Optional per-folder coverage for a code source",
+        properties: {
+          project_id: { type: "string" }, source_id: { type: "string" },
+          branch: { type: "string" }, depth: { type: "integer", default: 2 },
+        },
+        required: ["project_id", "source_id"],
+      } },
       required: [],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
 
-  handler: async () => {
+  handler: async (input) => {
     // Lazy-load all state sources to avoid forcing heavy modules at parse time
     const { VERSION } = await import("../config.js");
     const { configuredEmbeddingStatus } = await import("../embedding-status.js");
@@ -96,6 +111,11 @@ export const statusTool: Tool<Record<string, never>, StatusOutput> = {
       }
     }
 
+    let coverageTree: StatusOutput["coverage_tree"];
+    if (input.tree) {
+      try { coverageTree = await getCoverageTree(input.tree); }
+      catch (error) { coverageTree = { error: (error as Error).message }; }
+    }
     return {
       version: VERSION,
       daemon_running: daemonRunning,
@@ -103,6 +123,8 @@ export const statusTool: Tool<Record<string, never>, StatusOutput> = {
       daemon_port: daemonPort,
       daemon_version: daemonVersion,
       ...embeddingStatus,
+      coverage: getCoverage(),
+      ...(coverageTree && { coverage_tree: coverageTree }),
     };
   },
 };
