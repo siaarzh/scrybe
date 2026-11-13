@@ -53,7 +53,8 @@ describe("enqueue dedupe", () => {
     const running = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
     expect(running).toBe("run-1");
     // A running pass may already have read files the new request is about, so it must not absorb it.
-    void enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    // Never starts in this test; teardown stops the queue and rejects it.
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" }).catch(() => {});
     expect(getPending()).toHaveLength(1);
     const queuedId = getPending()[0]!.jobId;
     expect(queuedId).not.toBe(running);
