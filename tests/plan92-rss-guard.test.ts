@@ -76,6 +76,7 @@ import {
   MAX_RSS_SOFT_BYTES,
   MAX_RSS_HARD_BYTES,
   RESTART_WATCHDOG_MS,
+  resolveParkRssBytes,
 } from "../src/daemon/rss-guard.js";
 import { diagEmit } from "../src/daemon/events.js";
 
@@ -372,5 +373,27 @@ describe("startRssGuard — timer wiring", () => {
 
     vi.advanceTimersByTime(500);
     expect(doRestart).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveParkRssBytes", () => {
+  const MB = 1024 * 1024;
+
+  it("never parks when either ceiling is 0, even with an explicit level", () => {
+    const env = { SCRYBE_BRAKE_PARK_RSS_MB: "2000" };
+    expect(resolveParkRssBytes(0, 3072 * MB, env)).toBe(0);
+    expect(resolveParkRssBytes(1536 * MB, 0, env)).toBe(0);
+  });
+
+  it("raises an explicit level below the soft ceiling to the soft ceiling, with one log line", () => {
+    expect(resolveParkRssBytes(1536 * MB, 3072 * MB, { SCRYBE_BRAKE_PARK_RSS_MB: "500" })).toBe(1536 * MB);
+    expect(diagEmit).toHaveBeenCalledTimes(1);
+    expect(diagEmit).toHaveBeenCalledWith(expect.objectContaining({ event: "brake.park-level-raised" }));
+  });
+
+  it("keeps an explicit level at or above the soft ceiling, and defaults to the midpoint", () => {
+    expect(resolveParkRssBytes(1536 * MB, 3072 * MB, { SCRYBE_BRAKE_PARK_RSS_MB: "2000" })).toBe(2000 * MB);
+    expect(resolveParkRssBytes(1536 * MB, 3072 * MB, {})).toBe(2304 * MB);
+    expect(diagEmit).not.toHaveBeenCalled();
   });
 });

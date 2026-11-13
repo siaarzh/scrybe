@@ -198,31 +198,62 @@ export function planEphemeralIndex(branch: string, labelOverride?: string): { la
   return { label, contentRef };
 }
 
+const FINAL_JOB_STATUSES = new Set(["done", "failed", "cancelled", "deferred_memory", "interrupted"]);
+const DEFERRED_MEMORY_MESSAGE = "The job was set aside because the daemon's memory was high; it will run again after the daemon restarts, as a new job.";
+
 async function pollInProcessJob(jobId: string, timeoutMs = 10 * 60_000): Promise<ReturnType<typeof getJobStatus>> {
   const deadline = Date.now() + timeoutMs;
   let status = getJobStatus(jobId);
   while (Date.now() < deadline) {
     status = getJobStatus(jobId);
-    if (status && (status.status === "done" || status.status === "failed" || status.status === "cancelled")) break;
+    if (status && FINAL_JOB_STATUSES.has(status.status)) break;
     await new Promise((r) => setTimeout(r, 150));
   }
   return status;
 }
 
-async function pollDaemonJob(client: DaemonClient, jobId: string, timeoutMs = 10 * 60_000): Promise<{ status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null; pause_reason?: string | null }> {
+async function pollDaemonJob(
+  client: DaemonClient,
+  jobId: string,
+  timeoutMs = 10 * 60_000,
+): Promise<{ status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null; pause_reason?: string | null }> {
   const deadline = Date.now() + timeoutMs;
   let row = await client.jobStatus(jobId) as { status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null; pause_reason?: string | null } | null;
   while (Date.now() < deadline) {
     row = await client.jobStatus(jobId) as typeof row;
-    if (row && (row.status === "done" || row.status === "failed" || row.status === "cancelled")) break;
+    if (row && FINAL_JOB_STATUSES.has(row.status)) break;
     await new Promise((r) => setTimeout(r, 150));
   }
   return row ?? { status: "failed", error_message: `Job '${jobId}' status unavailable` };
 }
 
+type EphemeralStatus = "paused" | "deferred_memory" | "interrupted" | "queued" | "running";
+type EphemeralResult = {
+  label: string; chunks_new: number; chunks_reused: number; duration_ms: number;
+  status?: EphemeralStatus; pause_reason?: string; message?: string; job_id?: string;
+};
+
+/** The result for a job that did not finish: never the success shape. */
+function unfinishedEphemeral(
+  label: string, jobId: string, start: number,
+  row: { status: string; error_message?: string | null; pause_reason?: string | null },
+): EphemeralResult {
+  const base = { label, chunks_new: 0, chunks_reused: 0, duration_ms: Date.now() - start, job_id: jobId };
+  if (row.status === "paused") return { ...base, status: "paused", pause_reason: row.pause_reason ?? undefined };
+  if (row.status === "deferred_memory") return { ...base, status: "deferred_memory", message: DEFERRED_MEMORY_MESSAGE };
+  if (row.status === "interrupted") {
+    return { ...base, status: "interrupted", message: row.error_message ?? "The job was interrupted by a daemon restart." };
+  }
+  return {
+    ...base,
+    status: row.status === "queued" ? "queued" : "running",
+    message: `Still ${row.status === "queued" ? "queued" : "running"} after 10 minutes; poll reindex_status with job_id.`,
+  };
+}
+
 export const indexEphemeralTool: Tool<
   { project_id: string; branch: string; source_id?: string; label?: string },
-  { label: string; chunks_new: number; chunks_reused: number; duration_ms: number; status?: "paused"; pause_reason?: string }
+  EphemeralResult
 > = {
   spec: {
     name: "index_ephemeral",
@@ -272,10 +303,10 @@ export const indexEphemeralTool: Tool<
         const job = resp.jobs[0];
         if (!job) throw new Error("Daemon returned no job");
         const finalRow = await pollDaemonJob(client, job.jobId);
-        if (finalRow.status === "failed") throw new Error(finalRow.error_message ?? `index_ephemeral failed for label '${ephemeralLabel}'`);
-        if (finalRow.status === "paused") {
-          return { label: ephemeralLabel, chunks_new: 0, chunks_reused: 0, duration_ms: Date.now() - start, status: "paused", pause_reason: finalRow.pause_reason ?? undefined };
+        if (finalRow.status === "failed" || finalRow.status === "cancelled") {
+          throw new Error(finalRow.error_message ?? `index_ephemeral ${finalRow.status} for label '${ephemeralLabel}'`);
         }
+        if (finalRow.status !== "done") return unfinishedEphemeral(ephemeralLabel, job.jobId, start, finalRow);
         const durationMs = (finalRow.started_at != null && finalRow.finished_at != null)
           ? finalRow.finished_at - finalRow.started_at
           : Date.now() - start;
@@ -297,8 +328,8 @@ export const indexEphemeralTool: Tool<
     if (finalState.status === "failed" || finalState.status === "cancelled") {
       throw new Error(finalState.error ?? `index_ephemeral failed for label '${ephemeralLabel}'`);
     }
-    if (finalState.status === "paused") {
-      return { label: ephemeralLabel, chunks_new: 0, chunks_reused: 0, duration_ms: Date.now() - start, status: "paused", pause_reason: finalState.pause_reason ?? undefined };
+    if (finalState.status === "paused" || finalState.status === "deferred_memory" || finalState.status === "interrupted") {
+      return unfinishedEphemeral(ephemeralLabel, jobResult, start, { ...finalState, error_message: finalState.error });
     }
     if (finalState.status !== "done") {
       throw new Error(`index_ephemeral timed out waiting for label '${ephemeralLabel}' (last status: ${finalState.status})`);

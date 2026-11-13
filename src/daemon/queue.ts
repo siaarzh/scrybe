@@ -57,6 +57,8 @@ export interface QueueRequest {
   priority?: JobPriority;
   /** False for --no-brake: never pause or cap this run. */
   brake?: boolean;
+  /** Set when the start-up reconcile re-queues a dead job; stored on the new row. */
+  requeueAttempt?: number;
 }
 
 interface PendingItem extends QueueRequest {
@@ -210,6 +212,7 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
       type: req.type ?? "reindex",
       result: null,
       content_ref: req.contentRef ?? null,
+      requeue_attempt: req.requeueAttempt ?? null,
     });
   } catch { /* non-fatal */ }
 
@@ -272,6 +275,7 @@ export function enqueue(req: QueueRequest): Promise<string> {
       type: req.type ?? "reindex",
       result: null,
       content_ref: req.contentRef ?? null,
+      requeue_attempt: req.requeueAttempt ?? null,
     });
   } catch { /* non-fatal */ }
   return new Promise<string>((resolve, reject) => {
@@ -282,7 +286,7 @@ export function enqueue(req: QueueRequest): Promise<string> {
 }
 
 /**
- * An already queued reindex for the same project, source and branch that makes the request redundant.
+ * An already queued reindex for the same project, source, branch and content ref that makes the request redundant.
  * An incremental request is covered by any queued run; a full request only by a queued full.
  * A running job never covers a request: it may already have passed files that changed since it started.
  */
@@ -293,7 +297,8 @@ function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" }
     (x.type ?? "reindex") === "reindex" &&
     x.projectId === req.projectId &&
     x.sourceId === req.sourceId &&
-    x.branch === req.branch;
+    x.branch === req.branch &&
+    (x.contentRef ?? null) === (req.contentRef ?? null);
 
   for (const p of _pending) {
     if (same(p) && (!wantFull || p.mode === "full")) {

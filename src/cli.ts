@@ -72,8 +72,8 @@ async function checkForUpdates(): Promise<string | null> {
 
 // ─── Daemon-routed index helper ───────────────────────────────────────────────
 
-async function runIndexViaDaemon(
-  client: DaemonClient,
+export async function runIndexViaDaemon(
+  client: Pick<DaemonClient, "submitReindex" | "jobStatus" | "cancelJob">,
   projectId: string,
   sourceId: string | undefined,
   mode: IndexMode,
@@ -146,6 +146,16 @@ async function runIndexViaDaemon(
     } else if (row.status === "cancelled") {
       process.stdout.write("\n");
       console.log("Cancelled.");
+      break;
+    } else if (row.status === "deferred_memory") {
+      process.stdout.write("\n");
+      console.error("Set aside: the daemon's memory was high. It will run again after the daemon restarts, as a new job.");
+      process.exitCode = 1;
+      break;
+    } else if (row.status === "interrupted") {
+      process.stdout.write("\n");
+      console.error(`Interrupted: ${row.error_message ?? "the daemon restarted"}`);
+      process.exitCode = 1;
       break;
     }
   }

@@ -100,6 +100,19 @@ describe("enqueue dedupe", () => {
     enqueue({ projectId: "p", sourceId: "t", branch: "b1", mode: "incremental" }).catch(() => {});
     expect(getPending()).toHaveLength(3);
   });
+
+  it("keeps requests that read different git refs apart, and merges a missing ref only with another missing one", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", contentRef: "origin/b", mode: "incremental" }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", contentRef: "refs/mr/1", mode: "incremental" }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" }).catch(() => {});
+    expect(getPending()).toHaveLength(3);
+    const noRef = getPending()[2]!.jobId;
+    expect(await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" })).toBe(noRef);
+    expect(getPending()).toHaveLength(3);
+  });
 });
 
 describe("submitToQueue dedupe", () => {
@@ -113,6 +126,15 @@ describe("submitToQueue dedupe", () => {
     expect(second.jobId).toBe(first.jobId);
     expect(second.duplicateOfPending).toBe(true);
     expect(getPending()).toHaveLength(1);
+  });
+
+  it("stores the re-queue attempt on the new job's row", async () => {
+    const { initQueue, submitToQueue } = await import("../src/daemon/queue.js");
+    const { getJobRow } = await import("../src/jobs-store.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    const r = submitToQueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full", requeueAttempt: 2 });
+    expect(getJobRow(r.jobId)).toMatchObject({ mode: "full", requeue_attempt: 2 });
   });
 
   it("still rejects a non-duplicate at the depth cap", async () => {

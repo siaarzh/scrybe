@@ -137,7 +137,8 @@ const SCHEMA_SQL = `
       paused_at     INTEGER,
       files_total   INTEGER,
       files_done    INTEGER,
-      chunks_embedded INTEGER
+      chunks_embedded INTEGER,
+      requeue_attempt INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_project_status
       ON jobs(project_id, status);
@@ -175,6 +176,7 @@ const JOB_COLUMNS: Array<[string, string]> = [
   ["files_total", "INTEGER"],
   ["files_done", "INTEGER"],
   ["chunks_embedded", "INTEGER"],
+  ["requeue_attempt", "INTEGER"],
 ];
 
 const BRANCH_STATE_COLUMNS: Array<[string, string]> = [

@@ -85,6 +85,7 @@ export function reconcileJobsAtStartup(
       detail: {
         interrupted: rec.interrupted, cancelled: rec.cancelled, sampleJobIds: rec.sampleJobIds, cutoffMs,
         requeued: requeuedJobIds.length, requeuedJobIds: requeuedJobIds.slice(0, 5),
+        requeueSkipped: rec.requeueSkipped ?? 0,
       },
     });
   } catch (e) {

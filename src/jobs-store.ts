@@ -36,6 +36,8 @@ export interface JobRow {
   files_total?: number | null;
   files_done?: number | null;
   chunks_embedded?: number | null;
+  /** How many times the start-up reconcile has re-queued this job's work; null for a first run. */
+  requeue_attempt?: number | null;
 }
 
 export interface GcResult {
@@ -50,8 +52,8 @@ export function insertJob(row: JobRow): void {
   getDB().prepare(`
     INSERT INTO jobs
       (job_id, project_id, source_id, branch, mode, status, phase,
-       queued_at, started_at, finished_at, error_message, origin, type, result, content_ref)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       queued_at, started_at, finished_at, error_message, origin, type, result, content_ref, requeue_attempt)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     row.job_id,
     row.project_id,
@@ -68,6 +70,7 @@ export function insertJob(row: JobRow): void {
     row.type ?? "reindex",
     row.result ?? null,
     row.content_ref ?? null,
+    row.requeue_attempt ?? null,
   );
 }
 
@@ -190,20 +193,30 @@ export interface RequeueSpec {
   sourceId?: string;
   branch?: string;
   contentRef?: string;
-  /** Always incremental: a full run clears the branch's file hashes and saves them per file, so an incremental pass resumes where the dead run stopped. */
-  mode: "incremental";
+  /**
+   * The dead job's own mode, except a full run that had started embedding comes back incremental:
+   * it had already cleared the branch's file hashes and saved them per file, so an incremental pass resumes it.
+   */
+  mode: IndexMode;
+  /** Stored on the new job's row so the next start can stop re-queueing work that keeps dying. */
+  requeueAttempt: number;
 }
 
 export interface ReconcileResult {
   interrupted: number;
   cancelled: number;
   sampleJobIds: string[];
-  /** One entry per distinct project/source/branch among the closed jobs whose project and source are still registered. */
+  /** One entry per distinct project/source/branch among the closed daemon jobs whose project and source are still registered. */
   requeue?: RequeueSpec[];
+  /** Closed jobs not re-queued because their work was already re-queued the maximum number of times. */
+  requeueSkipped?: number;
 }
 
 const REQUEUE_MESSAGE = "interrupted by daemon restart";
 const DEFERRED_REQUEUE_MESSAGE = "deferred for memory; re-queued after daemon restart";
+const REQUEUE_LIMIT_MESSAGE = "interrupted by daemon restart; not re-queued after repeated interruptions";
+/** Automatic re-runs allowed for one piece of work before the start-up reconcile gives up on it. */
+export const MAX_REQUEUE_ATTEMPTS = 2;
 
 /**
  * Close jobs queued before `beforeEpochMs`: `interrupted`, or `cancelled` if the project is gone.
@@ -231,14 +244,16 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
   let interrupted: { changes: number };
   let deferredClosed: { changes: number };
   let cancelled: { changes: number };
+  let skipped = 0;
   db.exec("BEGIN IMMEDIATE");
   try {
     sample = db.prepare(`SELECT job_id FROM jobs WHERE (${pending}) OR (${deferred}) ORDER BY queued_at LIMIT 5`)
       .all(beforeEpochMs, beforeEpochMs) as Array<{ job_id: string }>;
+    // In-process CLI/MCP runs may still be alive in their own process; only daemon jobs are re-run here.
     toRequeue = readable
       ? db.prepare(`
           SELECT * FROM jobs
-          WHERE ((${pending}) OR (${deferred})) AND type='reindex' AND project_id!='*' AND ${registered}
+          WHERE ((${pending}) OR (${deferred})) AND type='reindex' AND origin='daemon' AND project_id!='*' AND ${registered}
           ORDER BY queued_at
         `).all(beforeEpochMs, beforeEpochMs, ...idParams) as unknown as JobRow[]
       : [];
@@ -254,25 +269,37 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
       UPDATE jobs SET status='cancelled', error_message='project no longer exists (zombie cleanup)', finished_at=?
       WHERE ((${pending}) OR (${deferred})) AND ${removed}
     `).run(now, beforeEpochMs, beforeEpochMs, ...idParams) as unknown as { changes: number };
+    toRequeue = toRequeue.filter((row) => !row.source_id || sourcesByProject.get(row.project_id)?.has(row.source_id));
+    const exhausted = toRequeue.filter((row) => (row.requeue_attempt ?? 0) >= MAX_REQUEUE_ATTEMPTS);
+    const markExhausted = db.prepare("UPDATE jobs SET error_message=? WHERE job_id=?");
+    for (const row of exhausted) markExhausted.run(REQUEUE_LIMIT_MESSAGE, row.job_id);
+    skipped = exhausted.length;
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
 
-  const seen = new Set<string>();
-  const requeue: RequeueSpec[] = [];
+  const byKey = new Map<string, RequeueSpec>();
   for (const row of toRequeue) {
-    if (row.source_id && !sourcesByProject.get(row.project_id)?.has(row.source_id)) continue;
+    const attempt = row.requeue_attempt ?? 0;
+    if (attempt >= MAX_REQUEUE_ATTEMPTS) continue;
+    const mode: IndexMode = row.mode === "full" && row.files_total == null ? "full" : "incremental";
     const key = JSON.stringify([row.project_id, row.source_id, row.branch]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    requeue.push({
+    const prev = byKey.get(key);
+    if (prev) {
+      // Several dead jobs for one branch become one run: full if any needs it, counted as the most-retried one.
+      if (mode === "full") prev.mode = "full";
+      prev.requeueAttempt = Math.max(prev.requeueAttempt, attempt + 1);
+      continue;
+    }
+    byKey.set(key, {
       projectId: row.project_id,
       ...(row.source_id && { sourceId: row.source_id }),
       ...(row.branch && { branch: row.branch }),
       ...(row.content_ref && { contentRef: row.content_ref }),
-      mode: "incremental",
+      mode,
+      requeueAttempt: attempt + 1,
     });
   }
 
@@ -280,7 +307,8 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
     interrupted: Number(interrupted.changes) + Number(deferredClosed.changes),
     cancelled: Number(cancelled.changes),
     sampleJobIds: sample.map((r) => r.job_id),
-    requeue,
+    requeue: [...byKey.values()],
+    requeueSkipped: skipped,
   };
 }
 

@@ -61,6 +61,24 @@ describe("status coverage", () => {
     ]);
   });
 
+  it("applies a whole-project running job to the HEAD branch only, not to a pinned branch", async () => {
+    fixture = await cloneFixture("sample-multi-branch-repo");
+    const branch = getCurrentBranch(fixture);
+    const { addProject } = await import("../src/registry.js");
+    const { getDB } = await import("../src/branch-state.js");
+    addProject({ id: "pinned", description: "Pinned", sources: [
+      { source_id: "code", source_config: { type: "code", root_path: fixture.path, languages: ["ts"] }, pinned_branches: ["zz-pinned"] },
+    ] });
+    getDB().prepare("INSERT INTO jobs(job_id,project_id,source_id,branch,mode,status,queued_at,origin,type,files_total,files_done) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run("project-job", "pinned", null, null, "incremental", "running", 1, "daemon", "reindex", 4, 2);
+    const { getCoverage } = await import("../src/coverage.js");
+    const entries = getCoverage("pinned");
+    expect(entries.find((e) => e.branch === branch)).toMatchObject({ state: "building", job_id: "project-job" });
+    const pinnedEntry = entries.find((e) => e.branch === "zz-pinned");
+    expect(pinnedEntry).toMatchObject({ state: "not_indexed" });
+    expect(pinnedEntry).not.toHaveProperty("job_id");
+  });
+
   it("reports the running job, not a newer one queued behind it", async () => {
     fixture = await cloneFixture("sample-multi-branch-repo");
     const branch = getCurrentBranch(fixture);

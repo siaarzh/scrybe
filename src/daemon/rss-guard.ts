@@ -98,12 +98,31 @@ export const MAX_RSS_HARD_BYTES = (() => {
   return mb * 1024 * 1024;
 })();
 
-/** Own-RSS level above which a running job parks itself: SCRYBE_BRAKE_PARK_RSS_MB, else the midpoint of the soft and hard ceilings (0 = never park). */
-export function resolveParkRssBytes(): number {
-  const mb = parseInt(process.env["SCRYBE_BRAKE_PARK_RSS_MB"] ?? "", 10);
-  if (Number.isFinite(mb) && mb > 0) return mb * 1024 * 1024;
-  if (MAX_RSS_SOFT_BYTES === 0 || MAX_RSS_HARD_BYTES === 0) return 0;
-  return Math.round((MAX_RSS_SOFT_BYTES + MAX_RSS_HARD_BYTES) / 2);
+/**
+ * Own-RSS level above which a running job parks itself: SCRYBE_BRAKE_PARK_RSS_MB, else the midpoint of the
+ * soft and hard ceilings. 0 = never park, which is always the case when either ceiling is 0. An explicit level
+ * below the soft ceiling is raised to it, so the daemon that parks a job is also over the level that restarts it.
+ */
+export function resolveParkRssBytes(
+  softBytes: number = MAX_RSS_SOFT_BYTES,
+  hardBytes: number = MAX_RSS_HARD_BYTES,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (softBytes === 0 || hardBytes === 0) return 0;
+  const mb = parseInt(env["SCRYBE_BRAKE_PARK_RSS_MB"] ?? "", 10);
+  if (Number.isFinite(mb) && mb > 0) {
+    const explicit = mb * 1024 * 1024;
+    if (explicit >= softBytes) return explicit;
+    diagEmit({
+      event: "brake.park-level-raised",
+      level: "warn",
+      configuredBytes: explicit,
+      parkBytes: softBytes,
+      message: "SCRYBE_BRAKE_PARK_RSS_MB is below SCRYBE_DAEMON_MAX_RSS_MB; parking at the soft ceiling instead",
+    });
+    return softBytes;
+  }
+  return Math.round((softBytes + hardBytes) / 2);
 }
 
 /**

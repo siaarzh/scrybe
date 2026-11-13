@@ -619,8 +619,8 @@ A job may also carry `pause_reason` (`"cpu"`, `"memory"` or `"heat"`) and `pause
 `status` values: `"queued"`, `"running"`, `"paused"`, `"deferred_memory"`, `"done"`, `"failed"`, `"cancelled"`, `"interrupted"`.
 
 - `"paused"` — indexing stopped itself because the machine is busy, low on memory, or hot; it resumes on its own. `pause_reason` says which.
-- `"deferred_memory"` — the job was parked because the daemon held too much memory. The next daemon start queues it again and it picks up where it stopped.
-- `"interrupted"` — the job was running when the daemon stopped or crashed; it is queued again on the next daemon start, and you can also rerun it yourself.
+- `"deferred_memory"` — the job was parked because the daemon held too much memory. The next daemon start queues it again as a new job and it picks up where it stopped.
+- `"interrupted"` — the job was running when the daemon stopped or crashed. A daemon job is queued again on the next daemon start, at most twice for the same interrupted work; a job a separate CLI or MCP process ran is not. You can always rerun it yourself.
 
 A paused job still counts as active work, so the daemon does not shut itself down for being idle while one exists.
 
@@ -641,7 +641,7 @@ Task `status` values: `"pending"`, `"running"`, `"done"`, `"failed"`, `"cancelle
 
 ### `index_ephemeral`
 
-Index an open MR's remote branch under a throwaway `_ephemeral/` label, so it can be searched without disturbing the project's normally indexed branches. Waits for the index to finish and returns a result (unlike the other reindex tools, it does not return a `job_id` to poll).
+Index an open MR's remote branch under a throwaway `_ephemeral/` label, so it can be searched without disturbing the project's normally indexed branches. Waits for the index to finish and returns a result (unlike the other reindex tools, it returns a `job_id` to poll only when the job did not finish).
 
 scrybe does **not** fetch the branch itself — fetch the ref first (e.g. `git fetch origin <branch>`), then call this tool. If the ref isn't resolvable locally, it fails with the same "not found locally — fetch the ref first" error `reindex_source`/`index` surface.
 
@@ -658,7 +658,14 @@ Never creates a `pin_branches` entry and is invisible to the fetch-poller — ca
 
 **Returns:** `{ label, chunks_new, chunks_reused, duration_ms }` — `chunks_new` is the total chunks processed for the branch (embedded + already-existing chunks merely tagged onto it); a finer-grained `chunks_reused` split isn't tracked at this layer today, so it is currently always `0`.
 
-If the job is still paused when the tool's 10-minute wait runs out, the call returns `{ label, chunks_new: 0, chunks_reused: 0, duration_ms, status: "paused", pause_reason }` instead of reporting a failure. `pause_reason` is `"cpu"`, `"memory"` or `"heat"`. The job stays paused and resumes on its own when the machine is free; run the call again later to get its result.
+If the job did not finish, the call returns `{ label, chunks_new: 0, chunks_reused: 0, duration_ms, job_id, status }` with one of these `status` values instead of the result above:
+
+- `"paused"` — still paused when the tool's 10-minute wait ran out, with `pause_reason` (`"cpu"`, `"memory"` or `"heat"`). The job resumes on its own when the machine is free; run the call again later to get its result.
+- `"deferred_memory"` — the daemon set the job aside because its memory was high, with a `message` saying so. It runs again as a new job after the daemon restarts.
+- `"interrupted"` — the daemon restarted while the job ran, with a `message`.
+- `"queued"` or `"running"` — the job had not finished when the 10-minute wait ran out, with a `message`; poll `reindex_status` with `job_id`.
+
+A failed or cancelled job is reported as an error.
 
 ---
 
