@@ -7,7 +7,7 @@ import { embedLocalBatched, getLocalModelThreads, reloadLocalModel, resetLocalEm
 import { installOrtThreadCap, resolveIndexThreads } from "../src/util/ort-thread-cap.js";
 
 const modelId = "Xenova/all-MiniLM-L6-v2";
-const cacheDir = process.env.SCRYBE_TEST_MODEL_CACHE ?? process.env.SCRYBE_MODEL_CACHE_DIR ?? "/home/siaarzh/repos/scrybe-wt-146-p5/.model-cache";
+const cacheDir = process.env.SCRYBE_TEST_MODEL_CACHE ?? process.env.SCRYBE_MODEL_CACHE_DIR ?? "";
 const modelPath = join(cacheDir, modelId, "onnx", "model_quantized.onnx");
 const previousCache = process.env.SCRYBE_MODEL_CACHE_DIR;
 const previousThreads = process.env.SCRYBE_INDEX_THREADS;
