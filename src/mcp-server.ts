@@ -8,6 +8,7 @@ import {
 import { VERSION } from "./config.js";
 import { checkAndMigrate } from "./schema-version.js";
 import { mcpTools } from "./tools/all-tools.js";
+import { toMcpContent } from "./tools/search-envelope.js";
 
 // ─── MCP tool list ────────────────────────────────────────────────────────────
 
@@ -93,7 +94,7 @@ export async function runMcpServer(): Promise<void> {
         return jsonResult({ job_id: jr.jobId, status: "started" });
       }
 
-      return jsonResult(result);
+      return toMcpContent(result);
     } catch (err) {
       return jsonResult(classifyError(err));
     }

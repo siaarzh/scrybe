@@ -20,6 +20,7 @@ import {
   addSourceTool, updateSourceTool, removeSourceTool,
 } from "./tools/source.js";
 import { searchCodeTool } from "./tools/search.js";
+import { isSearchEnvelope } from "./tools/search-envelope.js";
 import { ensureRunning, DaemonClient } from "./daemon/client.js";
 import type { IndexMode } from "./types.js";
 
@@ -46,6 +47,7 @@ function printResult<T>(result: T | JobResult<T>, formatCli?: (r: T) => string):
   if (!result || typeof result !== "object" || !("jobId" in (result as object))) {
     const output = formatCli ? formatCli(result as T) : JSON.stringify(result, null, 2);
     if (output) console.log(output);
+    if (isSearchEnvelope(result) && result.note) console.error(result.note);
   }
   // Job result: caller handles awaiting (via the registration loop); just print job_id
 }

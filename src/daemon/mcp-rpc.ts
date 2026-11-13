@@ -14,6 +14,7 @@ import http from "node:http";
 import { VERSION } from "../config.js";
 import { mcpTools } from "../tools/all-tools.js";
 import type { JSONSchema } from "../tools/types.js";
+import { ENVELOPE_HEADER, toRpcPayload } from "../tools/search-envelope.js";
 import { diagEmit } from "./events.js";
 import { sampleNow, createSpanRssTracker } from "./mem-sampler.js";
 import { isCallerFacing } from "./caller-error.js";
@@ -424,7 +425,8 @@ async function handleRpc(
 
   const outcome = await dispatchMcpTool(method, params, clientId);
   if (outcome.ok) {
-    jsonRes(res, 200, { id, result: outcome.result } satisfies RpcSuccess);
+    const announced = req.headers[ENVELOPE_HEADER] === "1";
+    jsonRes(res, 200, { id, result: toRpcPayload(outcome.result, announced) } satisfies RpcSuccess);
   } else {
     jsonRes(res, 200, { id, error: outcome.error } satisfies RpcError);
   }

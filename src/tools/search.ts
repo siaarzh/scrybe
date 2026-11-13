@@ -7,6 +7,17 @@ import { getTableHealth, invalidateHealthCache as _invalidateHealthCache, needsM
 import { getExpectedDimensions } from "../health-probe.js";
 import { getProject, resolveEmbeddingConfig, assignTableName } from "../registry.js";
 import { getPlugin } from "../plugins/index.js";
+import { buildIndexNote, getSearchCoverage } from "../coverage.js";
+import { SearchEnvelope } from "./search-envelope.js";
+
+function indexNote(projectId: string, opts: Parameters<typeof getSearchCoverage>[1]): string | undefined {
+  try {
+    return buildIndexNote(getSearchCoverage(projectId, opts));
+  } catch (err) {
+    console.error(`[scrybe] index note unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
 
 // ─── Ticket metadata helpers (Plan 42) ───────────────────────────────────────
 
@@ -181,7 +192,7 @@ function requireEmbedding(): string | null {
 
 export const searchCodeTool: Tool<
   { project_id: string; query: string; top_k?: number; branch?: string },
-  SearchResult[]
+  SearchEnvelope<SearchResult>
 > = {
   spec: {
     name: "search_code",
@@ -216,7 +227,7 @@ export const searchCodeTool: Tool<
       throw err;
     }
     const results = await searchCode(query, project_id, { limit: top_k ?? 10, ...(branch && { branch }) });
-    return results;
+    return new SearchEnvelope(results, indexNote(project_id, { kind: "code", ...(branch && { branch }) }));
   },
   cliOpts: ([query, opts]) => ({
     project_id: String(opts.projectId),
@@ -224,7 +235,7 @@ export const searchCodeTool: Tool<
     top_k: parseInt(String(opts.topK ?? "10"), 10),
     branch: opts.branch ? String(opts.branch) : undefined,
   }),
-  formatCli: (results) => results.map((r) => {
+  formatCli: ({ results }) => results.map((r) => {
     const sym = r.symbol_name ? ` · ${r.symbol_name}` : "";
     const branchLine = r.branches.length > 0
       ? `\n  Branches: ${r.branches.join(", ")}`
@@ -235,7 +246,7 @@ export const searchCodeTool: Tool<
 
 export const searchKnowledgeTool: Tool<
   { project_id: string; query: string; top_k?: number; source_id?: string; item_types?: string[] },
-  ParsedKnowledgeSearchResult[]
+  SearchEnvelope<ParsedKnowledgeSearchResult>
 > = {
   spec: {
     name: "search_knowledge",
@@ -277,7 +288,7 @@ export const searchKnowledgeTool: Tool<
       throw err;
     }
     const results = await searchKnowledge(query, project_id, top_k ?? 10, source_id, item_types);
-    return results.map(toParsed);
+    return new SearchEnvelope(results.map(toParsed), indexNote(project_id, { kind: "knowledge", ...(source_id && { sourceIds: [source_id] }) }));
   },
   cliOpts: ([query, opts]) => ({
     project_id: String(opts.projectId),
@@ -286,7 +297,7 @@ export const searchKnowledgeTool: Tool<
     source_id: opts.sourceId ? String(opts.sourceId) : undefined,
     item_types: opts.itemTypes ? String(opts.itemTypes).split(",").map((s: string) => s.trim()) : undefined,
   }),
-  formatCli: (results) => results.map((r) => {
+  formatCli: ({ results }) => results.map((r) => {
     const authorLine = r.author ? `\n  Author: ${r.author}  ${r.timestamp}` : "";
     const metaParts: string[] = [];
     if (r.state) metaParts.push(`state:${r.state}`);

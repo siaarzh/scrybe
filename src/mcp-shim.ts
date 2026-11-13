@@ -9,6 +9,7 @@ import { VERSION, readScrybeConfig } from "./config.js";
 import { DaemonClient, ensureRunning, DAEMON_COLD_START_WAIT_MS } from "./daemon/client.js";
 import { readPidfile } from "./daemon/pidfile.js";
 import { KNOWN_TOOL_NAMES } from "./tools/tool-names.js";
+import { toMcpContent } from "./tools/search-envelope.js";
 import { compareSemVer, getMajorVersion } from "./util/semver-compare.js";
 
 // ─── Version boundary for lancedb upgrade comms ───────────────────────────────
@@ -199,6 +200,7 @@ async function _singleRpc(url: string, method: string, params: Record<string, un
     headers: {
       "Content-Type": "application/json",
       "X-Scrybe-Client-Id": _clientId,
+      "X-Scrybe-Envelope": "1",
     },
     body: JSON.stringify({ id, method, params }),
     signal: AbortSignal.timeout(30000),
@@ -1370,7 +1372,7 @@ export async function runMcpShim(): Promise<void> {
 
         try {
           const result = await callRpc(name, params);
-          return jsonResult(result);
+          return toMcpContent(result);
         } catch (err) {
           // Plan 121 D8 — the daemon that made this session "healthy" can
           // die mid-session. getShimMode() caches a "healthy" mode until

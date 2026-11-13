@@ -15,6 +15,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 - `status` reports index coverage for each source and branch: complete, stale, building with percent, paused with reason, interrupted, or not indexed.
 - `status` accepts an optional `tree` parameter, and `scrybe status --tree` shows indexed and total files by folder plus missing files.
+- Search results carry a short second text block naming any searched source or branch that is still building, paused, interrupted, behind or not indexed (none when the index is complete); searching a branch that was never indexed now says so instead of returning a silent empty list.
 - `SCRYBE_INDEX_THREADS` caps how many CPU threads the local embedding model uses.
 - Jobs have a `paused` status, with the reason (`cpu`, `memory` or `heat`), shown in `reindex_status`, `list_jobs` and `queue_status`; `index_ephemeral` returns `status: "paused"` and `pause_reason` instead of a bare non-final status. A paused job still counts as active work, so the daemon is not shut down for being idle. Per-job progress (files total and done, chunks embedded) is kept in the job record and survives a restart.
 

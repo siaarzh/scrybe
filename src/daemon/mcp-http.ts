@@ -8,6 +8,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { VERSION } from "../config.js";
 import { buildManifest, dispatchMcpTool, getClientId, maskInternalErrorMessage } from "./mcp-rpc.js";
+import { toMcpContent } from "../tools/search-envelope.js";
 
 function methodNotAllowed(res: http.ServerResponse): void {
   const data = JSON.stringify({
@@ -67,7 +68,7 @@ export async function toCallToolResult(
   }
 
   try {
-    return jsonResult(result);
+    return toMcpContent(result);
   } catch (err) {
     // Masked the same way as /mcp/rpc's internal-error path (#102).
     const message = err instanceof Error ? err.message : String(err);

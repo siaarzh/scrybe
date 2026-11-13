@@ -1,4 +1,4 @@
-import { getDB, listBranches, listFullBuildIncomplete, resolveBranchForPath } from "./branch-state.js";
+import { getDB, listBranches, listFullBuildIncomplete, resolveBranchForPath, resolveBranchForSearch } from "./branch-state.js";
 import { listProjects } from "./registry.js";
 import { gitExec } from "./util/git-exec.js";
 import { walkRepoFiles } from "./chunker.js";
@@ -78,6 +78,30 @@ function resolveCodeRef(rootPath: string, branch: string, pinned: Set<string>, h
   return gitExec(["rev-parse", "--verify", ref], { cwd: rootPath });
 }
 
+type CoverageDb = ReturnType<typeof getDB>;
+type CoverageSource = ReturnType<typeof listProjects>[number]["sources"][number];
+
+function coverageEntryFor(
+  db: CoverageDb, now: number, projectId: string, source: CoverageSource, branch: string,
+  ctx: { code: boolean; rootPath: string; head: string; pinned: Set<string> },
+): CoverageEntry {
+  const { code, rootPath, head, pinned } = ctx;
+  const branchState = db.prepare("SELECT last_indexed_sha, last_indexed_at, full_started_at FROM branch_state WHERE project_id=? AND source_id=? AND branch=?")
+    .get(projectId, source.source_id, branch) as CoverageInput["branch_state"];
+  const tags = db.prepare("SELECT COUNT(DISTINCT file_path) AS n FROM branch_tags WHERE project_id=? AND source_id=? AND branch=?")
+    .get(projectId, source.source_id, branch) as { n: number };
+  const job = db.prepare("SELECT * FROM jobs WHERE project_id=? AND type='reindex' AND (source_id IS NULL OR (source_id=? AND (branch=? OR (branch IS NULL AND ?=1)))) ORDER BY status IN ('running','paused') DESC, queued_at DESC, rowid DESC LIMIT 1")
+    .get(projectId, source.source_id, branch, branch === head ? 1 : 0) as JobRow | undefined;
+  const done = code ? undefined : db.prepare("SELECT MAX(finished_at) AS at FROM jobs WHERE project_id=? AND type='reindex' AND status='done' AND (source_id=? OR source_id IS NULL) AND (branch='*' OR branch IS NULL)")
+    .get(projectId, source.source_id) as { at: number | null };
+  return deriveCoverageState({
+    project_id: projectId, source_id: source.source_id, branch, kind: code ? "code" : "ticket",
+    job, branch_state: branchState, tag_count: tags.n,
+    head_sha: code ? resolveCodeRef(rootPath, branch, pinned, head) : null,
+    last_done_at: done?.at, now, ticket_interval: ticketIdleMs(),
+  });
+}
+
 export function getCoverage(projectId?: string): CoverageEntry[] {
   const db = getDB();
   const now = Date.now();
@@ -93,25 +117,71 @@ export function getCoverage(projectId?: string): CoverageEntry[] {
       const branches = code
         ? [...new Set([head, ...pinned, ...listBranches(project.id, source.source_id), ...listFullBuildIncomplete(project.id, source.source_id)])].sort()
         : ["*"];
-      for (const branch of branches) {
-        const branchState = db.prepare("SELECT last_indexed_sha, last_indexed_at, full_started_at FROM branch_state WHERE project_id=? AND source_id=? AND branch=?")
-          .get(project.id, source.source_id, branch) as CoverageInput["branch_state"];
-        const tags = db.prepare("SELECT COUNT(DISTINCT file_path) AS n FROM branch_tags WHERE project_id=? AND source_id=? AND branch=?")
-          .get(project.id, source.source_id, branch) as { n: number };
-        const job = db.prepare("SELECT * FROM jobs WHERE project_id=? AND type='reindex' AND (source_id IS NULL OR (source_id=? AND (branch=? OR (branch IS NULL AND ?=1)))) ORDER BY status IN ('running','paused') DESC, queued_at DESC, rowid DESC LIMIT 1")
-          .get(project.id, source.source_id, branch, branch === head ? 1 : 0) as JobRow | undefined;
-        const done = code ? undefined : db.prepare("SELECT MAX(finished_at) AS at FROM jobs WHERE project_id=? AND type='reindex' AND status='done' AND (source_id=? OR source_id IS NULL) AND (branch='*' OR branch IS NULL)")
-          .get(project.id, source.source_id) as { at: number | null };
-        entries.push(deriveCoverageState({
-          project_id: project.id, source_id: source.source_id, branch, kind: code ? "code" : "ticket",
-          job, branch_state: branchState, tag_count: tags.n,
-          head_sha: code ? resolveCodeRef(rootPath, branch, pinned, head) : null,
-          last_done_at: done?.at, now, ticket_interval: ticketIdleMs(),
-        }));
-      }
+      for (const branch of branches) entries.push(coverageEntryFor(db, now, project.id, source, branch, { code, rootPath, head, pinned }));
     }
   }
   return entries;
+}
+
+export function getSearchCoverage(
+  projectId: string,
+  opts: { kind: "code" | "knowledge"; sourceIds?: string[]; branch?: string },
+): CoverageEntry[] {
+  const project = listProjects().find((p) => p.id === projectId);
+  if (!project) return [];
+  const db = getDB();
+  const now = Date.now();
+  const wanted = opts.kind === "code" ? "code" : "ticket";
+  const entries: CoverageEntry[] = [];
+  for (const source of project.sources) {
+    if (source.source_config.type !== wanted) continue;
+    if (opts.sourceIds && opts.sourceIds.length > 0 && !opts.sourceIds.includes(source.source_id)) continue;
+    const code = wanted === "code";
+    const rootPath = code ? (source.source_config as { root_path: string }).root_path : "";
+    const head = code ? resolveBranchForPath(rootPath) : "*";
+    let branch = head;
+    if (code && opts.branch) branch = resolveBranchForSearch(project.id, source.source_id, opts.branch) ?? opts.branch;
+    if (branch === "*" && code) continue;
+    entries.push(coverageEntryFor(db, now, project.id, source, branch, { code, rootPath, head, pinned: new Set(source.pinned_branches ?? []) }));
+  }
+  return entries;
+}
+
+function formatAge(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`;
+}
+
+const PAUSE_TEXT: Record<string, string> = { cpu: "machine busy", memory: "low memory", heat: "machine hot" };
+
+function describeEntry(e: CoverageEntry): string {
+  const name = e.kind === "code" ? `${e.project_id}/${e.source_id}@${e.branch}` : `${e.project_id}/${e.source_id}`;
+  const pct = e.percent !== undefined ? `${e.percent}%` : undefined;
+  const age = e.age_ms != null ? formatAge(e.age_ms) : undefined;
+  switch (e.state) {
+    case "building": return `${name} is building${pct ? ` (${pct})` : ""}`;
+    case "paused": {
+      const reason = e.pause_reason ? PAUSE_TEXT[e.pause_reason] ?? e.pause_reason : undefined;
+      return `${name} is paused${reason ? ` (${reason})` : ""}${pct ? ` at ${pct}` : ""}`;
+    }
+    case "interrupted": return `${name} was interrupted mid-rebuild`;
+    case "stale":
+      return e.kind === "code"
+        ? `${name} is behind its branch${age ? ` (indexed ${age} ago)` : ""}`
+        : `${name} is stale${age ? ` (last fetch ${age} ago)` : ""}`;
+    case "not_indexed": return `${name} is not indexed, so these results are empty for it`;
+    default: return "";
+  }
+}
+
+export function buildIndexNote(entries: CoverageEntry[]): string | undefined {
+  const parts = entries.filter((e) => e.state !== "complete").map(describeEntry);
+  if (parts.length === 0) return undefined;
+  const shown = parts.slice(0, 4);
+  if (parts.length > 4) shown.push(`and ${parts.length - 4} more`);
+  return `Index note: ${shown.join("; ")}; results may be missing or out of date.`;
 }
 
 export interface CoverageTree {
