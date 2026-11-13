@@ -18,7 +18,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 ### Changed
 
 - Jobs interrupted by a daemon restart, and jobs parked for memory, are queued again when the daemon starts, picking up where the dead run stopped.
-- A reindex request that matches one already queued or running for the same project, source and branch is merged into it and returns that job's id.
+- A reindex request that matches one already queued for the same project, source and branch is merged into it and returns that job's id, so repeated triggers no longer pile up duplicate jobs.
 - The git-fetch and ticket pollers no longer wait for a job to start, so one slow job can't stall polling for other projects.
 
 ### Fixed

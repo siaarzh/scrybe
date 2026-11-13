@@ -47,14 +47,19 @@ describe("enqueue dedupe", () => {
     expect(getQueueStats().pending).toBe(1);
   });
 
-  it("returns the running job's id for an incremental request", async () => {
+  it("queues one incremental behind a running one, then merges further requests into it", async () => {
     const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
     initQueue({ pushEvent: vi.fn() });
     const running = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
     expect(running).toBe("run-1");
-    const again = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
-    expect(again).toBe("run-1");
-    expect(getPending()).toHaveLength(0);
+    // A running pass may already have read files the new request is about, so it must not absorb it.
+    void enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(getPending()).toHaveLength(1);
+    const queuedId = getPending()[0]!.jobId;
+    expect(queuedId).not.toBe(running);
+    const third = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(third).toBe(queuedId);
+    expect(getPending()).toHaveLength(1);
   });
 
   it("covers an incremental request with a queued full", async () => {

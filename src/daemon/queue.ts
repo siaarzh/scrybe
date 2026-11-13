@@ -277,11 +277,11 @@ export function enqueue(req: QueueRequest): Promise<string> {
 }
 
 /**
- * An already queued or running reindex for the same project, source and branch that makes the request redundant.
- * An incremental request is covered by any queued or running run; a full request only by a queued full,
- * because a running full may already have passed files that changed since it started.
+ * An already queued reindex for the same project, source and branch that makes the request redundant.
+ * An incremental request is covered by any queued run; a full request only by a queued full.
+ * A running job never covers a request: it may already have passed files that changed since it started.
  */
-function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" | "running" } | null {
+function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" } | null {
   if ((req.type ?? "reindex") !== "reindex") return null;
   const wantFull = (req.mode ?? "incremental") === "full";
   const same = (x: QueueRequest): boolean =>
@@ -292,11 +292,6 @@ function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" |
 
   for (const p of _pending) {
     if (same(p) && (!wantFull || p.mode === "full")) return { jobId: p.jobId, status: "queued" };
-  }
-  if (!wantFull) {
-    for (const e of _active.values()) {
-      if (same(e)) return { jobId: e.jobId, status: "running" };
-    }
   }
   return null;
 }
