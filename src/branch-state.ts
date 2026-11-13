@@ -28,7 +28,7 @@ export interface BranchSession {
   readonly knownChunkIds: ReadonlySet<string>;
   /** Apply a per-file outcome: update hashes + branch tags atomically. */
   applyFile(path: string, outcome: FileOutcome): void;
-  /** Delete all tags + hashes for the branch (full-reindex reset). */
+  /** Delete all tags + hashes for the branch and blank its indexed commit (full-reindex reset). */
   wipeBranch(): void;
   /** Return chunk IDs currently tagged for a file on this branch (for diagnostics). */
   snapshotChunkIdsForFile(path: string): string[];
@@ -151,6 +151,7 @@ const SCHEMA_SQL = `
       branch            TEXT NOT NULL,
       last_indexed_sha  TEXT NOT NULL,
       last_indexed_at   INTEGER,
+      full_started_at   INTEGER,
       PRIMARY KEY (project_id, source_id, branch)
     );
     CREATE INDEX IF NOT EXISTS idx_branch_state_lookup
@@ -176,16 +177,20 @@ const JOB_COLUMNS: Array<[string, string]> = [
   ["chunks_embedded", "INTEGER"],
 ];
 
-/** Add job columns an older database lacks; a read-only check first so an up-to-date DB never takes the write lock. */
-function ensureJobColumns(db: DatabaseSync): void {
-  const have = new Set((db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((r) => r.name));
-  for (const [name, type] of JOB_COLUMNS) {
+const BRANCH_STATE_COLUMNS: Array<[string, string]> = [
+  ["full_started_at", "INTEGER"],
+];
+
+/** Add columns an older database lacks; a read-only check first so an up-to-date DB never takes the write lock. */
+function ensureColumns(db: DatabaseSync, table: string, columns: Array<[string, string]>): void {
+  const have = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name));
+  for (const [name, type] of columns) {
     if (have.has(name)) continue;
     try {
-      db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     } catch (err) {
       // A concurrent process may have added it between the check and the ALTER.
-      const now = new Set((db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((r) => r.name));
+      const now = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name));
       if (!now.has(name)) throw err;
     }
   }
@@ -203,7 +208,8 @@ export function getDB(): DatabaseSync {
     db.exec(SCHEMA_SQL);
     db.prepare("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('version','1')").run();
   }
-  ensureJobColumns(db);
+  ensureColumns(db, "jobs", JOB_COLUMNS);
+  ensureColumns(db, "branch_state", BRANCH_STATE_COLUMNS);
 
   _db = db;
   return db;
@@ -276,7 +282,54 @@ export function getLastIndexedSha(projectId: string, sourceId: string, branch: s
   const row = getDB().prepare(
     "SELECT last_indexed_sha FROM branch_state WHERE project_id=? AND source_id=? AND branch=?"
   ).get(projectId, sourceId, branch) as { last_indexed_sha: string } | undefined;
-  return row?.last_indexed_sha ?? null;
+  // An empty string is the "no indexed commit" value: the column is NOT NULL.
+  return row?.last_indexed_sha || null;
+}
+
+/**
+ * Record that a full run of this branch has started, before it deletes anything.
+ * Also blanks the indexed commit, so nothing treats the branch as up to date while it is set.
+ */
+export function setFullStartedAt(
+  projectId: string,
+  sourceId: string,
+  branch: string,
+  at: number = Date.now()
+): void {
+  getDB().prepare(
+    `INSERT INTO branch_state (project_id, source_id, branch, last_indexed_sha, last_indexed_at, full_started_at)
+     VALUES (?, ?, ?, '', NULL, ?)
+     ON CONFLICT(project_id, source_id, branch)
+     DO UPDATE SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=excluded.full_started_at`
+  ).run(projectId, sourceId, branch, at);
+}
+
+/** Clear the full-run marker after a run of this branch finished successfully. */
+export function clearFullStartedAt(projectId: string, sourceId: string, branch: string): void {
+  const db = getDB();
+  // A row that only existed to carry the marker goes away with it.
+  db.prepare(
+    "DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=? AND last_indexed_sha=''"
+  ).run(projectId, sourceId, branch);
+  db.prepare(
+    "UPDATE branch_state SET full_started_at=NULL WHERE project_id=? AND source_id=? AND branch=?"
+  ).run(projectId, sourceId, branch);
+}
+
+/** When a full run of this branch started and has not yet finished successfully, or null. */
+export function getFullStartedAt(projectId: string, sourceId: string, branch: string): number | null {
+  const row = getDB().prepare(
+    "SELECT full_started_at FROM branch_state WHERE project_id=? AND source_id=? AND branch=?"
+  ).get(projectId, sourceId, branch) as { full_started_at: number | null } | undefined;
+  return row?.full_started_at ?? null;
+}
+
+/** Branches of a source whose last full run started and has not yet finished successfully. */
+export function listFullBuildIncomplete(projectId: string, sourceId: string): string[] {
+  const rows = getDB().prepare(
+    "SELECT branch FROM branch_state WHERE project_id=? AND source_id=? AND full_started_at IS NOT NULL ORDER BY branch"
+  ).all(projectId, sourceId) as { branch: string }[];
+  return rows.map((r) => r.branch);
 }
 
 /** Records the last-indexed SHA for a (project, source, branch). Upsert. */
@@ -369,6 +422,14 @@ export function listEphemeralBranches(projectId: string, sourceId: string): stri
     "SELECT DISTINCT branch FROM branch_tags WHERE project_id=? AND source_id=? AND branch LIKE ? ESCAPE '\\'"
   ).all(projectId, sourceId, "\\_ephemeral/%") as { branch: string }[];
   return rows.map((r) => r.branch);
+}
+
+/** Return the set of chunk IDs tagged by any branch of this (project, source) other than `branch`. */
+export function getChunkIdsOnOtherBranches(projectId: string, sourceId: string, branch: string): Set<string> {
+  const rows = getDB().prepare(
+    "SELECT DISTINCT chunk_id FROM branch_tags WHERE project_id=? AND source_id=? AND branch<>?"
+  ).all(projectId, sourceId, branch) as { chunk_id: string }[];
+  return new Set(rows.map((r) => r.chunk_id));
 }
 
 /** Return the set of all chunk IDs tagged for any branch of this (project, source). */
@@ -553,8 +614,9 @@ class BranchSessionImpl implements BranchSession {
     getDB().prepare(
       "DELETE FROM branch_tags WHERE project_id=? AND source_id=? AND branch=?"
     ).run(this._projectId, this._sourceId, this._branch);
+    // Keep the row: it carries the full-run marker, which must outlive the wipe.
     getDB().prepare(
-      "DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=?"
+      "UPDATE branch_state SET last_indexed_sha='', last_indexed_at=NULL WHERE project_id=? AND source_id=? AND branch=?"
     ).run(this._projectId, this._sourceId, this._branch);
     this._hashes = {};
     saveBranchHashesAtomic(this._projectId, this._sourceId, this._branch, this._hashes);

@@ -10,7 +10,7 @@
  * Idle interval:   SCRYBE_DAEMON_FETCH_IDLE_MS   (default 30 min)
  * Disable all fetching: SCRYBE_DAEMON_NO_FETCH=1
  */
-import { listBranches, getLastIndexedSha, setLastIndexedSha } from "../branch-state.js";
+import { listBranches, getLastIndexedSha, setLastIndexedSha, getFullStartedAt } from "../branch-state.js";
 import { gitExec, gitExecOrThrow } from "../util/git-exec.js";
 import { getSource } from "../registry.js";
 import { getState } from "./idle-state.js";
@@ -179,7 +179,8 @@ async function pollProject(ps: PollerState): Promise<void> {
     const lastIndexedSha = getLastIndexedSha(ps.projectId, ps.sourceId, branch);
 
     if (lastIndexedSha === null) {
-      if (indexedBranches.has(branch)) {
+      // A full build that never finished leaves the same shape; it must be re-run, not stamped.
+      if (indexedBranches.has(branch) && getFullStartedAt(ps.projectId, ps.sourceId, branch) === null) {
         // Bootstrap on upgrade: branch has chunks but no branch_state row yet.
         // Write current SHA as baseline; skip enqueue — nothing new to index.
         try {
@@ -187,7 +188,7 @@ async function pollProject(ps: PollerState): Promise<void> {
         } catch { /* non-fatal */ }
         continue;
       }
-      // Truly never indexed — preserve neverIndexed semantics.
+      // Never indexed, or a full build that never finished — preserve neverIndexed semantics.
       // branch = logical label (e.g. "dev"); contentRef = remote-tracking ref for content reads.
       await enqueueDetached({
         projectId: ps.projectId,

@@ -512,6 +512,38 @@ export async function deleteProject(projectId: string, tableName: string): Promi
   });
 }
 
+const DELETE_BATCH = 1000;
+
+/**
+ * Delete a project's rows except those whose chunk_id is in `keep`, in batched
+ * `IN (...)` deletes. With nothing to keep it is the single project-wide delete.
+ * Returns the number of distinct chunk ids deleted.
+ */
+export async function deleteProjectExcept(
+  projectId: string,
+  tableName: string,
+  keep: ReadonlySet<string>
+): Promise<number> {
+  if (keep.size === 0) {
+    const before = await countTableRows(tableName);
+    await deleteProject(projectId, tableName);
+    return before;
+  }
+  const existing = await openExistingTable(tableName);
+  if (!existing) return 0;
+  const doomed = [...new Set(await listChunkIds(projectId, tableName))].filter((id) => !keep.has(id));
+  if (doomed.length === 0) return 0;
+  const projectFilter = `project_id = '${escapeSql(projectId)}'`;
+  await writeWithRetry(tableName, async (t) => {
+    for (let i = 0; i < doomed.length; i += DELETE_BATCH) {
+      const ids = doomed.slice(i, i + DELETE_BATCH).map((id) => `'${escapeSql(id)}'`).join(", ");
+      await t.delete(`${projectFilter} AND chunk_id IN (${ids})`);
+    }
+    await maybeCompact(t);
+  });
+  return doomed.length;
+}
+
 export async function deleteFileChunks(
   projectId: string,
   filePath: string,

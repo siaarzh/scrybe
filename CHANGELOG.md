@@ -21,10 +21,13 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 - Jobs interrupted by a daemon restart, and jobs parked for memory, are queued again when the daemon starts, picking up where the dead run stopped.
 - A reindex request that matches one already queued for the same project, source and branch is merged into it and returns that job's id, so repeated triggers no longer pile up duplicate jobs.
 - The git-fetch and ticket pollers no longer wait for a job to start, so one slow job can't stall polling for other projects.
+- `list_branches` returns `full_build_incomplete`: the branches whose last full build hasn't finished, so their results may be partial.
 
 ### Fixed
 
 - Jobs left `running` or `queued` by a daemon that died are now closed whenever a daemon starts (`interrupted`, or `cancelled` for removed projects), except on a data dir that can't be locked, where another daemon might still own them. A job running at that moment in a separate CLI or MCP process that works without the daemon shows as `interrupted` until it finishes. Before, this cleanup ran only once, on upgrade, so stale jobs piled up in `list_jobs` and `queue_status`.
+- A full rebuild of one branch no longer removes search results from the other indexed branches of that source, such as pinned branches.
+- A full build that dies part-way is no longer marked up to date on the next git-fetch poll; the branch is queued for another run, which finishes what the dead one left.
 
 ---
 

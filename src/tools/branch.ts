@@ -1,5 +1,5 @@
 import { getProject } from "../registry.js";
-import { listBranches } from "../branch-state.js";
+import { listBranches, listFullBuildIncomplete } from "../branch-state.js";
 import {
   listPinned,
   addPinned,
@@ -12,7 +12,7 @@ import {
 import { checkIgnoreCoverage } from "../private-ignore.js";
 import type { Tool } from "./types.js";
 
-type BranchEntry = { source_id: string; branches: string[] };
+type BranchEntry = { source_id: string; branches: string[]; full_build_incomplete?: string[] };
 
 export const listBranchesTool: Tool<
   { project_id: string; source_id?: string },
@@ -21,7 +21,7 @@ export const listBranchesTool: Tool<
   spec: {
     name: "list_branches",
     // No cliName — CLI registration handles branch list / branch list --pinned as a composite
-    description: "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'.",
+    description: "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'. `full_build_incomplete` lists branches whose last full build has not finished; their results may be partial until a later run completes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -41,6 +41,7 @@ export const listBranchesTool: Tool<
     return sources.map((s) => ({
       source_id: s.source_id,
       branches: s.source_config.type === "code" ? listBranches(project_id, s.source_id) : ["*"],
+      full_build_incomplete: listFullBuildIncomplete(project_id, s.source_id),
     }));
   },
 };

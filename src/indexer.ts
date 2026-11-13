@@ -6,7 +6,7 @@ import { embedBatched, getCharCap, type HalvingSession } from "./embedder.js";
 import { readEntry, writeEntry, computeProbeSize } from "./embed-batch-state.js";
 import {
   upsert,
-  deleteProject,
+  deleteProjectExcept,
   createFtsIndex,
   createKnowledgeFtsIndex,
   upsertKnowledge,
@@ -25,7 +25,15 @@ import { appendFileSync, existsSync, readFileSync, rmSync, statSync } from "node
 import { basename, join } from "node:path";
 import { config } from "./config.js";
 import type { IndexMode, IndexResult, CodeChunk, KnowledgeChunk } from "./types.js";
-import { withBranchSession, resolveBranchForPath, setLastIndexedSha, type BranchTag } from "./branch-state.js";
+import {
+  withBranchSession,
+  resolveBranchForPath,
+  setLastIndexedSha,
+  setFullStartedAt,
+  clearFullStartedAt,
+  getChunkIdsOnOtherBranches,
+  type BranchTag,
+} from "./branch-state.js";
 import { scanRef, chunkFileContent } from "./plugins/code.js";
 import { getLanguage, walkRepoFiles } from "./chunker.js";
 import { normalizeContent } from "./normalize.js";
@@ -180,6 +188,8 @@ export async function indexSource(
       // --- Pre-flight corruption check (full mode only) ---
       if (mode === "full") {
         checkAbort(signal);
+        // Before anything is dropped or deleted: only a later successful run clears it.
+        setFullStartedAt(projectId, sourceId, branch);
         // Phase `preflight_health`. NOTE: every expensive step in here
         // (getTableHealth, restoreToVersion, dropTable, rmSync) is a single
         // blocking native/sync call, so the poll timer never gets a tick and
@@ -379,12 +389,16 @@ export async function indexSource(
       // samples below are placed in the loops themselves.
       const bytesTotal: number | undefined = await withPhase(phaseCtx, "stale_apply", async (phase) => {
       if (mode === "full") {
+        // Tags and hashes go first, so a run that dies after the row delete re-embeds every file.
+        session.wipeBranch();
         if (isCode) {
-          await deleteProject(projectId, tableName);
+          // Rows another branch still tags stay; only this branch's tags on them were dropped.
+          const keep = getChunkIdsOnOtherBranches(projectId, sourceId, branch);
+          const deleted = await deleteProjectExcept(projectId, tableName, keep);
+          phase.setWork({ chunks_kept_for_other_branches: keep.size, chunks_deleted: deleted });
         } else {
           await deleteKnowledgeProject(projectId, tableName);
         }
-        session.wipeBranch();
         for (const p of Object.keys(currentSources)) toReindex.add(p);
       } else {
         // Incremental: remove tags (and hashes) for deleted files.
@@ -824,6 +838,19 @@ export async function indexSource(
             error: String(shaWriteErr),
           });
         }
+      }
+
+      // Any successful run of this branch has hashed and embedded every file, so a dead full run is resumed.
+      try {
+        clearFullStartedAt(projectId, sourceId, branch);
+      } catch (markerErr) {
+        diagEmit({
+          event: "indexer.branch_state.write_failed",
+          projectId,
+          sourceId,
+          branch,
+          error: String(markerErr),
+        });
       }
 
       return result;

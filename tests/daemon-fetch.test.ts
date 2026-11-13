@@ -30,6 +30,7 @@ vi.mock("../src/branch-state.js", () => ({
   resolveBranchForPath: vi.fn().mockReturnValue("main"),
   getLastIndexedSha: vi.fn().mockReturnValue(null),
   setLastIndexedSha: vi.fn(),
+  getFullStartedAt: vi.fn().mockReturnValue(null),
 }));
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
