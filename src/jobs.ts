@@ -1,7 +1,11 @@
 import { randomBytes } from "crypto";
 import { indexProject, indexSource } from "./indexer.js";
 import { listProjects, getProject } from "./registry.js";
-import { insertJob, updateJobStatus, getJobRow, listJobRows, jobRowToState } from "./jobs-store.js";
+import {
+  insertJob, updateJobStatus, getJobRow, listJobRows, jobRowToState,
+  markJobPaused, markJobResumed, markJobDeferredMemory,
+} from "./jobs-store.js";
+import type { PauseReason } from "./jobs-store.js";
 import { classifyLocalLoadError } from "./onboarding/validate-provider.js";
 import type { IndexMode, JobState, SourceTask } from "./types.js";
 
@@ -46,9 +50,14 @@ function makePendingTask(sourceId: string, mode: IndexMode): SourceTask {
   };
 }
 
+/** A paused job still holds its project and still counts as running work. */
+function isLive(job: { status: string }): boolean {
+  return job.status === "running" || job.status === "paused";
+}
+
 function findRunningJobForProject(projectId: string): string | undefined {
   for (const [jobId, job] of _jobs) {
-    if (job.project_id === projectId && job.status === "running") {
+    if (job.project_id === projectId && isLive(job)) {
       return jobId;
     }
   }
@@ -74,6 +83,8 @@ function finalizeJobStatus(job: StoredJob): void {
       status: job.status,
       finished_at: job.finished_at,
       error_message: job.error ?? null,
+      pause_reason: null,
+      paused_at: null,
     });
   } catch { /* non-fatal — SQLite write failure doesn't block indexing */ }
 }
@@ -107,6 +118,17 @@ async function runTasks(jobId: string): Promise<void> {
     task.phase = "scanning";
     try { updateJobStatus(jobId, { phase: "scanning", started_at: task.started_at }); } catch { /* non-fatal */ }
 
+    // Durable progress, at most one write a second except at the start and end of embedding.
+    let lastProgressWrite = 0;
+    let filesDone = 0;
+    const persistProgress = (p: { files_total?: number; files_done: number; chunks_embedded: number }, force: boolean): void => {
+      Object.assign(job, p);
+      const now = Date.now();
+      if (!force && now - lastProgressWrite < 1000) return;
+      lastProgressWrite = now;
+      try { updateJobStatus(jobId, p); } catch { /* non-fatal */ }
+    };
+
     try {
       const result = await indexSource(job.project_id, task.source_id, task.mode, {
         signal: taskController.signal,
@@ -115,6 +137,17 @@ async function runTasks(jobId: string): Promise<void> {
         // Join key for per-phase memory records (phase-log.jsonl) ↔ the job's
         // activity-span in daemon-log.jsonl.
         jobId,
+        onProgress(report) {
+          if (report.phase === "embed_start") {
+            filesDone = 0;
+            persistProgress({ files_total: report.filesTotal ?? 0, files_done: 0, chunks_embedded: 0 }, true);
+          } else if (report.phase === "embed_batch") {
+            filesDone = report.filesEmbedded ?? filesDone;
+            persistProgress({ files_done: filesDone, chunks_embedded: report.chunksIndexed ?? 0 }, false);
+          } else if (report.phase === "embed_done") {
+            persistProgress({ files_done: filesDone, chunks_embedded: report.chunksIndexed ?? 0 }, true);
+          }
+        },
         onDownloadProgress(percent) {
           if (task.phase !== "downloading-model") {
             task.phase = "downloading-model";
@@ -154,7 +187,7 @@ async function runTasks(jobId: string): Promise<void> {
   }
 
   const j = _jobs.get(jobId);
-  if (j && j.status === "running") {
+  if (j && isLive(j)) {
     finalizeJobStatus(j);
   }
 }
@@ -243,7 +276,7 @@ export function submitJob(
   // Fire-and-forget
   runTasks(job.job_id).catch((err: unknown) => {
     const j = _jobs.get(job.job_id);
-    if (j && j.status === "running") {
+    if (j && isLive(j)) {
       j.status = "failed";
       j.error = classifyErrorMessage(err);
       j.finished_at = Date.now();
@@ -316,7 +349,7 @@ export function submitSourceJob(
 
   runTasks(job.job_id).catch((err: unknown) => {
     const j = _jobs.get(job.job_id);
-    if (j && j.status === "running") {
+    if (j && isLive(j)) {
       j.status = "failed";
       j.error = classifyErrorMessage(err);
       j.finished_at = Date.now();
@@ -409,7 +442,7 @@ export function submitAllJob(): string {
     }
   })().catch((err: unknown) => {
     const j = _jobs.get(job.job_id);
-    if (j && j.status === "running") {
+    if (j && isLive(j)) {
       j.status = "failed";
       j.error = classifyErrorMessage(err);
       j.finished_at = Date.now();
@@ -418,6 +451,40 @@ export function submitAllJob(): string {
   });
 
   return job.job_id;
+}
+
+/** Hold a running job: it stays live (still counted as active work) but is shown as paused with a reason. */
+export function pauseJob(jobId: string, reason: PauseReason): boolean {
+  const job = _jobs.get(jobId);
+  if (!job || job.status !== "running") return false;
+  job.status = "paused";
+  job.pause_reason = reason;
+  job.paused_at = Date.now();
+  try { markJobPaused(jobId, reason, job.paused_at); } catch { /* non-fatal */ }
+  return true;
+}
+
+export function resumeJob(jobId: string): boolean {
+  const job = _jobs.get(jobId);
+  if (!job || job.status !== "paused") return false;
+  job.status = "running";
+  job.pause_reason = null;
+  job.paused_at = null;
+  try { markJobResumed(jobId); } catch { /* non-fatal */ }
+  return true;
+}
+
+/** Stop a job and park it in SQLite as deferred_memory; the next daemon start re-enqueues it. */
+export function deferJobForMemory(jobId: string): boolean {
+  const job = _jobs.get(jobId);
+  if (!job || !isLive(job)) return false;
+  job.status = "deferred_memory";
+  job.pause_reason = null;
+  job.paused_at = null;
+  try { markJobDeferredMemory(jobId); } catch { /* non-fatal */ }
+  job.controller.abort();
+  for (const tc of job.taskControllers.values()) tc.abort();
+  return true;
 }
 
 export function getJobStatus(jobId: string): JobState | null {
@@ -437,7 +504,7 @@ export function getJobStatus(jobId: string): JobState | null {
 
 export function cancelJob(jobId: string, sourceId?: string): boolean {
   const job = _jobs.get(jobId);
-  if (!job || job.status !== "running") return false;
+  if (!job || !isLive(job)) return false;
 
   if (sourceId) {
     const task = job.tasks.find((t) => t.source_id === sourceId);
@@ -520,7 +587,7 @@ export function submitGcJob(
 /** Abort all currently running jobs. Used by SIGTERM/SIGINT handlers. */
 export function cancelAllJobs(): void {
   for (const job of _jobs.values()) {
-    if (job.status === "running") {
+    if (isLive(job)) {
       job.controller.abort();
       for (const tc of job.taskControllers.values()) {
         tc.abort();

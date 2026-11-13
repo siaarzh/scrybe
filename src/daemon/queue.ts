@@ -14,7 +14,7 @@ import { cpus } from "node:os";
 import { appendFileSync, existsSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "../config.js";
-import { submitJob, submitSourceJob, getJobStatus } from "../jobs.js";
+import { submitJob, submitSourceJob, getJobStatus, deferJobForMemory } from "../jobs.js";
 import { insertJob, updateJobStatus, cancelPendingGcJobs } from "../jobs-store.js";
 import { getProject, getSource, resolveEmbeddingConfig } from "../registry.js";
 import { diagEmit } from "./events.js";
@@ -157,6 +157,16 @@ export interface SubmitResult {
  * Returns status "rejected" if the queue depth cap is exceeded.
  */
 export function submitToQueue(req: QueueRequest): SubmitResult {
+  const covering = findCoveringJob(req);
+  if (covering) {
+    return {
+      jobId: covering.jobId,
+      status: covering.status,
+      queuePosition: covering.status === "queued" ? _pending.findIndex((p) => p.jobId === covering.jobId) : undefined,
+      duplicateOfPending: true,
+    };
+  }
+
   // Check queue depth cap before accepting
   if (MAX_QUEUE_DEPTH > 0 && _pending.length >= MAX_QUEUE_DEPTH) {
     diagEmit({
@@ -177,14 +187,6 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
   const jobId = randomBytes(4).toString("hex");
   const now = Date.now();
 
-  const duplicateOfPending = _pending.some(
-    (p) =>
-      p.projectId === req.projectId &&
-      p.sourceId === req.sourceId &&
-      (p.mode ?? "incremental") === (req.mode ?? "incremental") &&
-      p.branch === req.branch
-  );
-
   // Write to SQLite as "queued" so it's visible to list_jobs immediately
   try {
     insertJob({
@@ -202,6 +204,7 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
       origin: "daemon",
       type: req.type ?? "reindex",
       result: null,
+      content_ref: req.contentRef ?? null,
     });
   } catch { /* non-fatal */ }
 
@@ -211,10 +214,10 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
   drain();
 
   if (_active.has(jobId)) {
-    return { jobId, status: "running", duplicateOfPending };
+    return { jobId, status: "running", duplicateOfPending: false };
   }
   const queuePosition = _pending.findIndex((p) => p.jobId === jobId);
-  return { jobId, status: "queued", queuePosition: queuePosition >= 0 ? queuePosition : undefined, duplicateOfPending };
+  return { jobId, status: "queued", queuePosition: queuePosition >= 0 ? queuePosition : undefined, duplicateOfPending: false };
 }
 
 /**
@@ -226,6 +229,9 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
  * Rejects with an error if the queue depth cap is exceeded.
  */
 export function enqueue(req: QueueRequest): Promise<string> {
+  const covering = findCoveringJob(req);
+  if (covering) return Promise.resolve(covering.jobId);
+
   // Check queue depth cap before accepting
   if (MAX_QUEUE_DEPTH > 0 && _pending.length >= MAX_QUEUE_DEPTH) {
     diagEmit({
@@ -243,11 +249,78 @@ export function enqueue(req: QueueRequest): Promise<string> {
   }
 
   const jobId = randomBytes(4).toString("hex");
+  // The row makes the job durable, so a crash or a pause can find and re-enqueue it.
+  try {
+    insertJob({
+      job_id: jobId,
+      project_id: req.projectId,
+      source_id: req.sourceId ?? null,
+      branch: req.branch ?? null,
+      mode: req.mode ?? "incremental",
+      status: "queued",
+      phase: null,
+      queued_at: Date.now(),
+      started_at: null,
+      finished_at: null,
+      error_message: null,
+      origin: "daemon",
+      type: req.type ?? "reindex",
+      result: null,
+      content_ref: req.contentRef ?? null,
+    });
+  } catch { /* non-fatal */ }
   return new Promise<string>((resolve, reject) => {
     _pending.push({ ...req, jobId, resolve, reject });
     fireJobEventCallbacks(req.projectId, jobId, "submitted", req);
     drain();
   });
+}
+
+/**
+ * An already queued or running reindex for the same project, source and branch that makes the request redundant.
+ * An incremental request is covered by any queued or running run; a full request only by a queued full,
+ * because a running full may already have passed files that changed since it started.
+ */
+function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" | "running" } | null {
+  if ((req.type ?? "reindex") !== "reindex") return null;
+  const wantFull = (req.mode ?? "incremental") === "full";
+  const same = (x: QueueRequest): boolean =>
+    (x.type ?? "reindex") === "reindex" &&
+    x.projectId === req.projectId &&
+    x.sourceId === req.sourceId &&
+    x.branch === req.branch;
+
+  for (const p of _pending) {
+    if (same(p) && (!wantFull || p.mode === "full")) return { jobId: p.jobId, status: "queued" };
+  }
+  if (!wantFull) {
+    for (const e of _active.values()) {
+      if (same(e)) return { jobId: e.jobId, status: "running" };
+    }
+  }
+  return null;
+}
+
+/**
+ * Stop an active job and park it in SQLite as deferred_memory, freeing its queue slot so the
+ * pending count can reach zero. The next daemon start re-enqueues it. Returns false for an unknown job.
+ */
+export function deferActiveJobForMemory(jobId: string): boolean {
+  const entry = _active.get(jobId);
+  if (!entry || !deferJobForMemory(jobId)) return false;
+  clearInterval(entry.timer);
+  _active.delete(jobId);
+  emit({
+    ts: new Date().toISOString(),
+    level: "warn",
+    event: "job.deferred",
+    projectId: entry.projectId,
+    sourceId: entry.sourceId,
+    branch: entry.branch,
+    detail: { jobId, reason: "memory" },
+  });
+  drain();
+  return true;
 }
 
 /** Return pending jobs (queued but not yet started). Used by /status and queue_status. */
@@ -397,7 +470,7 @@ function drain(): void {
       rssTracker.sample();
 
       const status = getJobStatus(jobId);
-      if (!status || status.status === "running") return;
+      if (!status || status.status === "running" || status.status === "paused") return;
 
       clearInterval(timer);
       _active.delete(jobId);

@@ -9,7 +9,9 @@ import { listProjectsIfReadable } from "./registry.js";
 import type { IndexMode, JobState } from "./types.js";
 
 export type JobOrigin = "daemon" | "mcp" | "cli";
-export type PersistentJobStatus = "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted";
+export type PersistentJobStatus =
+  | "queued" | "running" | "paused" | "deferred_memory" | "done" | "failed" | "cancelled" | "interrupted";
+export type PauseReason = "cpu" | "memory" | "heat";
 export type JobType = "reindex" | "gc";
 
 export interface JobRow {
@@ -27,6 +29,13 @@ export interface JobRow {
   origin: JobOrigin;
   type: JobType;
   result: string | null;
+  /** Git ref the indexer reads content from, kept so a re-enqueued job reads the same ref. */
+  content_ref?: string | null;
+  pause_reason?: PauseReason | null;
+  paused_at?: number | null;
+  files_total?: number | null;
+  files_done?: number | null;
+  chunks_embedded?: number | null;
 }
 
 export interface GcResult {
@@ -41,8 +50,8 @@ export function insertJob(row: JobRow): void {
   getDB().prepare(`
     INSERT INTO jobs
       (job_id, project_id, source_id, branch, mode, status, phase,
-       queued_at, started_at, finished_at, error_message, origin, type, result)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       queued_at, started_at, finished_at, error_message, origin, type, result, content_ref)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     row.job_id,
     row.project_id,
@@ -58,6 +67,7 @@ export function insertJob(row: JobRow): void {
     row.origin,
     row.type ?? "reindex",
     row.result ?? null,
+    row.content_ref ?? null,
   );
 }
 
@@ -89,7 +99,8 @@ export function getLastGcTime(projectId: string, opts: { ignoreDebounceForFailed
 
 export function updateJobStatus(
   jobId: string,
-  updates: Partial<Pick<JobRow, "status" | "phase" | "started_at" | "finished_at" | "error_message" | "result">>,
+  updates: Partial<Pick<JobRow, "status" | "phase" | "started_at" | "finished_at" | "error_message" | "result" |
+    "pause_reason" | "paused_at" | "files_total" | "files_done" | "chunks_embedded">>,
 ): void {
   const db = getDB();
   const sets: string[] = [];
@@ -103,6 +114,31 @@ export function updateJobStatus(
 
   vals.push(jobId);
   db.prepare(`UPDATE jobs SET ${sets.join(",")} WHERE job_id=?`).run(...vals);
+}
+
+/** Mark a running job paused. Returns false when the row is not running. */
+export function markJobPaused(jobId: string, reason: PauseReason, now = Date.now()): boolean {
+  const r = getDB().prepare(
+    "UPDATE jobs SET status='paused', pause_reason=?, paused_at=? WHERE job_id=? AND status='running'"
+  ).run(reason, now, jobId) as unknown as { changes: number };
+  return Number(r.changes) > 0;
+}
+
+/** Put a paused job back to running and clear its pause fields. Returns false when the row is not paused. */
+export function markJobResumed(jobId: string): boolean {
+  const r = getDB().prepare(
+    "UPDATE jobs SET status='running', pause_reason=NULL, paused_at=NULL WHERE job_id=? AND status='paused'"
+  ).run(jobId) as unknown as { changes: number };
+  return Number(r.changes) > 0;
+}
+
+/** Park a running or paused job in SQLite so the next daemon start re-enqueues it. */
+export function markJobDeferredMemory(jobId: string): boolean {
+  const r = getDB().prepare(`
+    UPDATE jobs SET status='deferred_memory', pause_reason=NULL, paused_at=NULL, error_message=?
+    WHERE job_id=? AND status IN ('running','paused')
+  `).run("deferred: daemon memory is high", jobId) as unknown as { changes: number };
+  return Number(r.changes) > 0;
 }
 
 export function getJobRow(jobId: string): JobRow | null {
@@ -148,13 +184,31 @@ export function cancelPendingGcJobs(projectIds: string[]): number {
   return (result as unknown as { changes: number }).changes;
 }
 
+/** A job the start-up reconcile closed that should run again. */
+export interface RequeueSpec {
+  projectId: string;
+  sourceId?: string;
+  branch?: string;
+  contentRef?: string;
+  /** Always incremental: a full run clears the branch's file hashes and saves them per file, so an incremental pass resumes where the dead run stopped. */
+  mode: "incremental";
+}
+
 export interface ReconcileResult {
   interrupted: number;
   cancelled: number;
   sampleJobIds: string[];
+  /** One entry per distinct project/source/branch among the closed jobs whose project and source are still registered. */
+  requeue?: RequeueSpec[];
 }
 
-/** Close jobs queued before `beforeEpochMs`: `interrupted`, or `cancelled` if the project is gone. */
+const REQUEUE_MESSAGE = "interrupted by daemon restart";
+const DEFERRED_REQUEUE_MESSAGE = "deferred for memory; re-queued after daemon restart";
+
+/**
+ * Close jobs queued before `beforeEpochMs`: `interrupted`, or `cancelled` if the project is gone.
+ * `paused` counts as `running`; `deferred_memory` rows are closed as interrupted and handed back for re-queueing.
+ */
 export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
   const db = getDB();
   // An unreadable registry lists nothing; never call every project removed on that basis.
@@ -167,34 +221,66 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
   const registered = readable ? `project_id IN (${marks})` : "1";
   const removed = readable ? `project_id NOT IN (${marks})` : "0";
   const idParams = readable ? ids : [];
-  const pending = "status IN ('queued','running') AND queued_at < ?";
+  const pending = "status IN ('queued','running','paused') AND queued_at < ?";
+  const deferred = "status='deferred_memory' AND queued_at < ?";
 
+  const sourcesByProject = new Map((projects ?? []).map((p) => [p.id, new Set(p.sources.map((s) => s.source_id))]));
   const now = Date.now();
   let sample: Array<{ job_id: string }>;
+  let toRequeue: JobRow[];
   let interrupted: { changes: number };
+  let deferredClosed: { changes: number };
   let cancelled: { changes: number };
   db.exec("BEGIN IMMEDIATE");
   try {
-    sample = db.prepare(`SELECT job_id FROM jobs WHERE ${pending} ORDER BY queued_at LIMIT 5`)
-      .all(beforeEpochMs) as Array<{ job_id: string }>;
+    sample = db.prepare(`SELECT job_id FROM jobs WHERE (${pending}) OR (${deferred}) ORDER BY queued_at LIMIT 5`)
+      .all(beforeEpochMs, beforeEpochMs) as Array<{ job_id: string }>;
+    toRequeue = readable
+      ? db.prepare(`
+          SELECT * FROM jobs
+          WHERE ((${pending}) OR (${deferred})) AND type='reindex' AND project_id!='*' AND ${registered}
+          ORDER BY queued_at
+        `).all(beforeEpochMs, beforeEpochMs, ...idParams) as unknown as JobRow[]
+      : [];
     interrupted = db.prepare(`
-      UPDATE jobs SET status='interrupted', error_message='interrupted by daemon restart', finished_at=?
+      UPDATE jobs SET status='interrupted', error_message=?, finished_at=?
       WHERE ${pending} AND ${registered}
-    `).run(now, beforeEpochMs, ...idParams) as unknown as { changes: number };
+    `).run(REQUEUE_MESSAGE, now, beforeEpochMs, ...idParams) as unknown as { changes: number };
+    deferredClosed = db.prepare(`
+      UPDATE jobs SET status='interrupted', error_message=?, finished_at=?
+      WHERE ${deferred} AND ${registered}
+    `).run(DEFERRED_REQUEUE_MESSAGE, now, beforeEpochMs, ...idParams) as unknown as { changes: number };
     cancelled = db.prepare(`
       UPDATE jobs SET status='cancelled', error_message='project no longer exists (zombie cleanup)', finished_at=?
-      WHERE ${pending} AND ${removed}
-    `).run(now, beforeEpochMs, ...idParams) as unknown as { changes: number };
+      WHERE ((${pending}) OR (${deferred})) AND ${removed}
+    `).run(now, beforeEpochMs, beforeEpochMs, ...idParams) as unknown as { changes: number };
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
 
+  const seen = new Set<string>();
+  const requeue: RequeueSpec[] = [];
+  for (const row of toRequeue) {
+    if (row.source_id && !sourcesByProject.get(row.project_id)?.has(row.source_id)) continue;
+    const key = JSON.stringify([row.project_id, row.source_id, row.branch]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    requeue.push({
+      projectId: row.project_id,
+      ...(row.source_id && { sourceId: row.source_id }),
+      ...(row.branch && { branch: row.branch }),
+      ...(row.content_ref && { contentRef: row.content_ref }),
+      mode: "incremental",
+    });
+  }
+
   return {
-    interrupted: Number(interrupted.changes),
+    interrupted: Number(interrupted.changes) + Number(deferredClosed.changes),
     cancelled: Number(cancelled.changes),
     sampleJobIds: sample.map((r) => r.job_id),
+    requeue,
   };
 }
 
@@ -204,7 +290,7 @@ export function getQueueStatus(projectId?: string): { running: JobRow[]; queued:
   const vals: SQLVal[] = projectId ? [projectId] : [];
 
   const running = db
-    .prepare(`SELECT * FROM jobs WHERE status='running' ${filter} ORDER BY started_at`)
+    .prepare(`SELECT * FROM jobs WHERE status IN ('running','paused') ${filter} ORDER BY started_at`)
     .all(...vals) as unknown as JobRow[];
   const queued = db
     .prepare(`SELECT * FROM jobs WHERE status='queued' ${filter} ORDER BY queued_at`)
@@ -241,7 +327,12 @@ export function jobRowToState(row: JobRow): JobState {
     started_at: row.started_at ?? row.queued_at,
     finished_at: row.finished_at ?? null,
     error: row.error_message ?? null,
-    // Plan 27: surface type and result so the formatter can render gc jobs correctly.
+    pause_reason: row.pause_reason ?? null,
+    paused_at: row.paused_at ?? null,
+    files_total: row.files_total ?? null,
+    files_done: row.files_done ?? null,
+    chunks_embedded: row.chunks_embedded ?? null,
+    // Surface type and result so the formatter can render gc jobs correctly.
     type: row.type ?? "reindex",
     result: row.result ?? null,
   } as JobState & { type: string; result: string | null };

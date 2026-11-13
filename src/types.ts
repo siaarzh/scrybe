@@ -185,7 +185,13 @@ export interface JobState {
   /** Set on single-source reindex jobs */
   source_id?: string;
   mode: IndexMode;
-  status: "queued" | "running" | "done" | "cancelled" | "failed" | "interrupted";
+  status: "queued" | "running" | "paused" | "deferred_memory" | "done" | "cancelled" | "failed" | "interrupted";
+  /** Set while status is "paused". */
+  pause_reason?: "cpu" | "memory" | "heat" | null;
+  paused_at?: number | null;
+  files_total?: number | null;
+  files_done?: number | null;
+  chunks_embedded?: number | null;
   tasks: SourceTask[];
   started_at: number;
   finished_at: number | null;

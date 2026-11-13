@@ -209,9 +209,9 @@ async function pollInProcessJob(jobId: string, timeoutMs = 10 * 60_000): Promise
   return status;
 }
 
-async function pollDaemonJob(client: DaemonClient, jobId: string, timeoutMs = 10 * 60_000): Promise<{ status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null }> {
+async function pollDaemonJob(client: DaemonClient, jobId: string, timeoutMs = 10 * 60_000): Promise<{ status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null; pause_reason?: string | null }> {
   const deadline = Date.now() + timeoutMs;
-  let row = await client.jobStatus(jobId) as { status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null } | null;
+  let row = await client.jobStatus(jobId) as { status: string; error_message?: string | null; started_at?: number | null; finished_at?: number | null; pause_reason?: string | null } | null;
   while (Date.now() < deadline) {
     row = await client.jobStatus(jobId) as typeof row;
     if (row && (row.status === "done" || row.status === "failed" || row.status === "cancelled")) break;
@@ -222,7 +222,7 @@ async function pollDaemonJob(client: DaemonClient, jobId: string, timeoutMs = 10
 
 export const indexEphemeralTool: Tool<
   { project_id: string; branch: string; source_id?: string; label?: string },
-  { label: string; chunks_new: number; chunks_reused: number; duration_ms: number }
+  { label: string; chunks_new: number; chunks_reused: number; duration_ms: number; status?: "paused"; pause_reason?: string }
 > = {
   spec: {
     name: "index_ephemeral",
@@ -273,6 +273,9 @@ export const indexEphemeralTool: Tool<
         if (!job) throw new Error("Daemon returned no job");
         const finalRow = await pollDaemonJob(client, job.jobId);
         if (finalRow.status === "failed") throw new Error(finalRow.error_message ?? `index_ephemeral failed for label '${ephemeralLabel}'`);
+        if (finalRow.status === "paused") {
+          return { label: ephemeralLabel, chunks_new: 0, chunks_reused: 0, duration_ms: Date.now() - start, status: "paused", pause_reason: finalRow.pause_reason ?? undefined };
+        }
         const durationMs = (finalRow.started_at != null && finalRow.finished_at != null)
           ? finalRow.finished_at - finalRow.started_at
           : Date.now() - start;
@@ -293,6 +296,9 @@ export const indexEphemeralTool: Tool<
     if (!finalState) throw new Error(`Job '${jobResult}' status unavailable`);
     if (finalState.status === "failed" || finalState.status === "cancelled") {
       throw new Error(finalState.error ?? `index_ephemeral failed for label '${ephemeralLabel}'`);
+    }
+    if (finalState.status === "paused") {
+      return { label: ephemeralLabel, chunks_new: 0, chunks_reused: 0, duration_ms: Date.now() - start, status: "paused", pause_reason: finalState.pause_reason ?? undefined };
     }
     if (finalState.status !== "done") {
       throw new Error(`index_ephemeral timed out waiting for label '${ephemeralLabel}' (last status: ${finalState.status})`);
@@ -494,7 +500,7 @@ export const listJobsTool: Tool<
     inputSchema: {
       type: "object",
       properties: {
-        status: { type: "string", enum: ["queued", "running", "done", "failed", "cancelled", "interrupted"], description: "Filter by status (omit for all jobs)" },
+        status: { type: "string", enum: ["queued", "running", "paused", "deferred_memory", "done", "failed", "cancelled", "interrupted"], description: "Filter by status (omit for all jobs)" },
       },
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -525,7 +531,8 @@ export const listJobsTool: Tool<
             : "0 orphans";
         } catch { /* ignore */ }
       }
-      return `[${job.job_id}] ${job.project_id} | ${jobType} | ${job.status} | ${elapsed}${detail ? ` | ${detail}` : ""}`;
+      const statusText = job.status === "paused" && job.pause_reason ? `paused (${job.pause_reason})` : job.status;
+      return `[${job.job_id}] ${job.project_id} | ${jobType} | ${statusText} | ${elapsed}${detail ? ` | ${detail}` : ""}`;
     }).join("\n");
   },
 };

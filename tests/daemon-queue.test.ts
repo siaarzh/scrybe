@@ -175,7 +175,7 @@ describe("enqueue — concurrency", () => {
 
     // Enqueue 2 jobs for the same project — second must wait
     const p1 = enqueue({ projectId: "same" });
-    enqueue({ projectId: "same" }); // queued
+    enqueue({ projectId: "same", mode: "full" }); // queued; a full is not covered by the running incremental
     await p1;
 
     expect(getQueueStats().active).toBe(1);
@@ -246,7 +246,7 @@ describe("stopQueue", () => {
     initQueue({ pushEvent: vi.fn() });
 
     await enqueue({ projectId: "proj" }); // active
-    const pending = enqueue({ projectId: "proj" }); // queued (same project)
+    const pending = enqueue({ projectId: "proj", mode: "full" }); // queued (same project; a full is not deduped against a running incremental)
 
     stopQueue();
     expect(getQueueStats().active).toBe(0);

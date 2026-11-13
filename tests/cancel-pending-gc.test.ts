@@ -87,7 +87,7 @@ describe("cancelPendingByType", () => {
     await enqueue({ projectId: "proj3", mode: "incremental" });
 
     // Queue a reindex AND a gc — both pending
-    const pendingReindexP = enqueue({ projectId: "proj3", mode: "incremental" });
+    const pendingReindexP = enqueue({ projectId: "proj3", mode: "full" }); // a full is not deduped against the running incremental
     const _pendingGcP = enqueue({ projectId: "proj3", type: "gc", mode: "incremental" });
     expect(getQueueStats().pending).toBe(2);
 

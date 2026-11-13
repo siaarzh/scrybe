@@ -147,7 +147,7 @@ async function cancelJobsForProject(projectId: string): Promise<number> {
   try {
     const db = getDB();
     const orphans = db.prepare(
-      "SELECT job_id, status FROM jobs WHERE project_id = ? AND status IN ('queued', 'running')"
+      "SELECT job_id, status FROM jobs WHERE project_id = ? AND status IN ('queued', 'running', 'paused', 'deferred_memory')"
     ).all(projectId) as Array<{ job_id: string; status: string }>;
 
     if (orphans.length === 0) return 0;
@@ -155,7 +155,7 @@ async function cancelJobsForProject(projectId: string): Promise<number> {
     const now = Date.now();
 
     // For running jobs: attempt in-memory abort (no-op outside daemon process)
-    const runningIds = orphans.filter((j) => j.status === "running").map((j) => j.job_id);
+    const runningIds = orphans.filter((j) => j.status === "running" || j.status === "paused").map((j) => j.job_id);
     if (runningIds.length > 0) {
       try {
         const { cancelJob } = await import("./jobs.js");

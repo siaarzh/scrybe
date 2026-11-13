@@ -14,7 +14,7 @@ import { listBranches, getLastIndexedSha, setLastIndexedSha } from "../branch-st
 import { gitExec, gitExecOrThrow } from "../util/git-exec.js";
 import { getSource } from "../registry.js";
 import { getState } from "./idle-state.js";
-import { enqueue } from "./queue.js";
+import { enqueueDetached } from "./enqueue-detached.js";
 import type { DaemonEvent } from "./http-server.js";
 import type { Project } from "../types.js";
 
@@ -189,13 +189,13 @@ async function pollProject(ps: PollerState): Promise<void> {
       }
       // Truly never indexed — preserve neverIndexed semantics.
       // branch = logical label (e.g. "dev"); contentRef = remote-tracking ref for content reads.
-      await enqueue({
+      await enqueueDetached({
         projectId: ps.projectId,
         sourceId: ps.sourceId,
         branch,
         contentRef: remoteBranch,
         mode: "incremental",
-      });
+      }, (err) => warnEnqueueFailed(ps.projectId, branch, err));
       changed.push(branch);
       deltasFound++;
       continue;
@@ -215,13 +215,13 @@ async function pollProject(ps: PollerState): Promise<void> {
           detail: { phase: "fetch-poller", outOfBandFetch: true, branch: remoteBranch, lastSha: lastIndexedSha, shaAfter },
         });
       }
-      await enqueue({
+      await enqueueDetached({
         projectId: ps.projectId,
         sourceId: ps.sourceId,
         branch,
         contentRef: remoteBranch,
         mode: "incremental",
-      });
+      }, (err) => warnEnqueueFailed(ps.projectId, branch, err));
       changed.push(branch);
       deltasFound++;
     }
@@ -246,6 +246,16 @@ async function pollProject(ps: PollerState): Promise<void> {
       detail: { phase: "fetch-poller.tick", branchesPolled, deltasFound, outOfBandDetected: outOfBandCount },
     });
   }
+}
+
+function warnEnqueueFailed(projectId: string, branch: string, err: Error): void {
+  _push?.({
+    ts: new Date().toISOString(),
+    level: "warn",
+    event: "watcher.event",
+    projectId,
+    detail: { phase: "fetch-poller", branch, enqueueFailed: err.message },
+  });
 }
 
 function resolveRemoteSha(rootPath: string, ref: string): string | null {

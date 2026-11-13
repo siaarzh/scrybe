@@ -131,7 +131,13 @@ const SCHEMA_SQL = `
       error_message TEXT,
       origin        TEXT NOT NULL,
       type          TEXT NOT NULL DEFAULT 'reindex',
-      result        TEXT
+      result        TEXT,
+      content_ref   TEXT,
+      pause_reason  TEXT,
+      paused_at     INTEGER,
+      files_total   INTEGER,
+      files_done    INTEGER,
+      chunks_embedded INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_project_status
       ON jobs(project_id, status);
@@ -161,6 +167,30 @@ function schemaIsComplete(db: DatabaseSync): boolean {
   return db.prepare("SELECT 1 FROM schema_meta WHERE key='version'").get() !== undefined;
 }
 
+const JOB_COLUMNS: Array<[string, string]> = [
+  ["content_ref", "TEXT"],
+  ["pause_reason", "TEXT"],
+  ["paused_at", "INTEGER"],
+  ["files_total", "INTEGER"],
+  ["files_done", "INTEGER"],
+  ["chunks_embedded", "INTEGER"],
+];
+
+/** Add job columns an older database lacks; a read-only check first so an up-to-date DB never takes the write lock. */
+function ensureJobColumns(db: DatabaseSync): void {
+  const have = new Set((db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((r) => r.name));
+  for (const [name, type] of JOB_COLUMNS) {
+    if (have.has(name)) continue;
+    try {
+      db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+    } catch (err) {
+      // A concurrent process may have added it between the check and the ALTER.
+      const now = new Set((db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((r) => r.name));
+      if (!now.has(name)) throw err;
+    }
+  }
+}
+
 export function getDB(): DatabaseSync {
   if (_db) return _db;
 
@@ -173,6 +203,7 @@ export function getDB(): DatabaseSync {
     db.exec(SCHEMA_SQL);
     db.prepare("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('version','1')").run();
   }
+  ensureJobColumns(db);
 
   _db = db;
   return db;

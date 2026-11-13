@@ -50,7 +50,8 @@ describe("reconcileOrphanedJobs", () => {
     expect(byId.get("live-q-new")!.status).toBe("queued");
     expect(byId.get("gone-q-new")!.status).toBe("queued");
 
-    expect(reconcileOrphanedJobs(CUTOFF)).toEqual({ interrupted: 0, cancelled: 0, sampleJobIds: [] });
+    expect(res.requeue).toEqual([{ projectId: "live", mode: "incremental" }]);
+    expect(reconcileOrphanedJobs(CUTOFF)).toEqual({ interrupted: 0, cancelled: 0, sampleJobIds: [], requeue: [] });
   });
 });
 

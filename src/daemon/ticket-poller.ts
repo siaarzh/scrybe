@@ -32,7 +32,7 @@ import { join } from "node:path";
 import { loadCursor } from "../cursors.js";
 import { config } from "../config.js";
 import { getState } from "./idle-state.js";
-import { enqueue } from "./queue.js";
+import { enqueueDetached } from "./enqueue-detached.js";
 import { diagEmit } from "./events.js";
 import { listProjects } from "../registry.js";
 import type { DaemonEvent } from "./http-server.js";
@@ -403,11 +403,17 @@ async function runPoller(ps: TicketPollerState): Promise<void> {
 }
 
 async function pollTicketSource(ps: TicketPollerState): Promise<void> {
-  await enqueue({
+  await enqueueDetached({
     projectId: ps.projectId,
     sourceId: ps.sourceId,
     mode: "incremental",
-  });
+  }, (err) => emit({
+    ts: new Date().toISOString(),
+    level: "warn",
+    event: "watcher.event",
+    projectId: ps.projectId,
+    detail: { phase: "ticket-poller", sourceId: ps.sourceId, enqueueFailed: err.message },
+  }));
 
   emit({
     ts: new Date().toISOString(),

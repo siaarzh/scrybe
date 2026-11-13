@@ -330,14 +330,14 @@ describe("ticket poller — per-host serialization", () => {
     } catch { /* ignore */ }
   });
 
-  it("reschedules the second poller for the same host when the first is in-flight", async () => {
+  it("does not hold the host while its enqueue waits for the job to start", async () => {
     const { loadCursor } = await import("../src/cursors.js");
     vi.mocked(loadCursor).mockReturnValue(null); // both sources cursorless → delay 0
 
     const { getState } = await import("../src/daemon/idle-state.js");
     vi.mocked(getState).mockReturnValue("hot");
 
-    // First enqueue never resolves → first poll stays in-flight indefinitely
+    // First enqueue never resolves (job never starts) → the poll must not wait for it
     const { enqueue } = await import("../src/daemon/queue.js");
     let firstCalled = false;
     vi.mocked(enqueue).mockImplementation(() => {
@@ -389,14 +389,9 @@ describe("ticket poller — per-host serialization", () => {
 
     startTicketPoller(projects);
 
-    // 1ms: both delay-0 timers fire. First runs (in-flight); second sees host busy → reschedules
+    // 1ms: both delay-0 timers fire; the first poll finishes without waiting, so the second is not held back
     await vi.advanceTimersByTimeAsync(1);
-    expect(enqueue).toHaveBeenCalledTimes(1);
-
-    // After 5000ms the second fires again but first is still in-flight → reschedules again
-    await vi.advanceTimersByTimeAsync(5100);
-    // Still only 1 — first is still blocking the host
-    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -417,7 +412,7 @@ describe("ticket poller — global concurrency cap (MAX_CONCURRENT=2)", () => {
     } catch { /* ignore */ }
   });
 
-  it("reschedules the 3rd poller when 2 are already in-flight (different hosts)", async () => {
+  it("does not let two slow enqueues starve the third poller", async () => {
     const { loadCursor } = await import("../src/cursors.js");
     vi.mocked(loadCursor).mockReturnValue(null); // all cursorless → delay 0
 
@@ -458,13 +453,13 @@ describe("ticket poller — global concurrency cap (MAX_CONCURRENT=2)", () => {
 
     startTicketPoller(projects);
 
-    // 1ms: all three delay-0 timers fire. Only first two should reach enqueue.
+    // 1ms: all three delay-0 timers fire; the two slow enqueues do not hold a poll slot
     await vi.advanceTimersByTimeAsync(1);
-    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(enqueue).mock.calls.length).toBeGreaterThanOrEqual(2);
 
-    // The third reschedules at ~5000ms — advance past it; first two still in-flight
+    // The third is reached within one reschedule
     await vi.advanceTimersByTimeAsync(5100);
-    expect(enqueue).toHaveBeenCalledTimes(2); // still only 2
+    expect(enqueue).toHaveBeenCalledTimes(3);
   });
 });
 

@@ -23,7 +23,7 @@ import { startBuildIntegrityCheck, getOwnModulePath } from "./build-integrity.js
 import { spawnDaemonDetached, describeDaemonMemoryCap } from "./spawn-detached.js";
 import { readCgroupMemoryStats } from "./cgroup-stats.js";
 import { listProjects, onProjectRemoved } from "../registry.js";
-import { reconcileOrphanedJobs, type ReconcileResult } from "../jobs-store.js";
+import { reconcileOrphanedJobs, type ReconcileResult, type RequeueSpec } from "../jobs-store.js";
 import { LifecycleManager } from "./lifecycle.js";
 import { rotateIfNeeded } from "./log-rotate.js";
 import { initAutoGc, evaluateRatioTrigger } from "./auto-gc.js";
@@ -44,11 +44,17 @@ function daemonLog(msg: string): void {
   _logWrite?.(line);
 }
 
+function requeueJob(spec: RequeueSpec): string | null {
+  const r = submitToQueue(spec);
+  return r.status === "rejected" ? null : r.jobId;
+}
+
 /** Only the data-dir lock holder may treat jobs queued before it took the lock as orphans. */
 export function reconcileJobsAtStartup(
   ownership: Pick<AcquireResult, "outcome" | "acquiredAtMs">,
   emit: (ev: DaemonEvent) => void,
   reconcile: (beforeEpochMs: number) => ReconcileResult = reconcileOrphanedJobs,
+  requeue: (spec: RequeueSpec) => string | null = requeueJob,
 ): void {
   if (ownership.outcome !== "acquired" || ownership.acquiredAtMs === undefined) return;
   const cutoffMs = ownership.acquiredAtMs;
@@ -61,12 +67,24 @@ export function reconcileJobsAtStartup(
     return;
   }
   if (rec.interrupted + rec.cancelled === 0) return;
+  const requeuedJobIds: string[] = [];
+  for (const spec of rec.requeue ?? []) {
+    try {
+      const id = requeue(spec);
+      if (id) requeuedJobIds.push(id);
+    } catch (e) {
+      daemonLog(`[scrybe daemon] could not re-enqueue ${spec.projectId}/${spec.sourceId ?? "*"}: ${e}`);
+    }
+  }
   try {
     emit({
       ts: new Date().toISOString(),
       level: "info",
       event: "jobs.reconciled",
-      detail: { interrupted: rec.interrupted, cancelled: rec.cancelled, sampleJobIds: rec.sampleJobIds, cutoffMs },
+      detail: {
+        interrupted: rec.interrupted, cancelled: rec.cancelled, sampleJobIds: rec.sampleJobIds, cutoffMs,
+        requeued: requeuedJobIds.length, requeuedJobIds: requeuedJobIds.slice(0, 5),
+      },
     });
   } catch (e) {
     daemonLog(`[scrybe daemon] jobs were reconciled but the event could not be emitted: ${e}`);
@@ -446,13 +464,14 @@ export async function runDaemon(): Promise<void> {
   });
   lifecycle.start();
 
+  // Wire queue → SSE ring buffer (must happen after startHttpServer exports pushEvent)
+  initQueue({ pushEvent });
+
+  // After initQueue: closed jobs are re-enqueued here and their events need the emitter.
   reconcileJobsAtStartup(ownership, (ev) => {
     pushEvent(ev);
     diagEmit({ level: ev.level, event: ev.event, detail: ev.detail });
   });
-
-  // Wire queue → SSE ring buffer (must happen after startHttpServer exports pushEvent)
-  initQueue({ pushEvent });
 
   // Wire auto-gc triggers (must happen after initQueue)
   const autoGcTracker = initAutoGc({ pushEvent });

@@ -1,0 +1,138 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+vi.mock("../src/jobs.js", () => ({
+  submitJob: vi.fn(),
+  submitSourceJob: vi.fn(),
+  getJobStatus: vi.fn(),
+  cancelJob: vi.fn(),
+  cancelAllJobs: vi.fn(),
+  deferJobForMemory: vi.fn(() => true),
+}));
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  vi.useFakeTimers();
+  const { getJobStatus, submitSourceJob } = await import("../src/jobs.js");
+  // Started jobs stay running, so they stay in the queue's active set.
+  vi.mocked(getJobStatus).mockReturnValue({ status: "running" } as ReturnType<typeof getJobStatus>);
+  let n = 0;
+  vi.mocked(submitSourceJob).mockImplementation(() => `run-${++n}`);
+});
+
+afterEach(async () => {
+  try {
+    const { stopQueue } = await import("../src/daemon/queue.js");
+    stopQueue();
+  } catch { /* ignore */ }
+  vi.useRealTimers();
+});
+
+/** Fill the project with a running job so later requests for it stay queued. */
+async function startBlocker() {
+  const { enqueue } = await import("../src/daemon/queue.js");
+  return enqueue({ projectId: "p", sourceId: "other", branch: "b", mode: "incremental" });
+}
+
+describe("enqueue dedupe", () => {
+  it("returns the existing id for a duplicate incremental while one is queued", async () => {
+    const { initQueue, enqueue, getQueueStats } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" }).catch(() => {});
+    const second = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    const { getPending } = await import("../src/daemon/queue.js");
+    expect(getPending()).toHaveLength(1);
+    expect(second).toBe(getPending()[0]!.jobId);
+    expect(getQueueStats().pending).toBe(1);
+  });
+
+  it("returns the running job's id for an incremental request", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    const running = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(running).toBe("run-1");
+    const again = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(again).toBe("run-1");
+    expect(getPending()).toHaveLength(0);
+  });
+
+  it("covers an incremental request with a queued full", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full" }).catch(() => {});
+    const fullId = getPending()[0]!.jobId;
+    const inc = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(inc).toBe(fullId);
+    expect(getPending()).toHaveLength(1);
+  });
+
+  it("enqueues a full request while a full is running", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    const running = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full" });
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full" }).catch(() => {});
+    expect(getPending()).toHaveLength(1);
+    expect(getPending()[0]!.jobId).not.toBe(running);
+  });
+
+  it("does not treat a full request as covered by a queued incremental", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full" }).catch(() => {});
+    expect(getPending()).toHaveLength(2);
+  });
+
+  it("keeps different branches and sources apart", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    enqueue({ projectId: "p", sourceId: "s", branch: "b1", mode: "incremental" }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "s", branch: "b2", mode: "incremental" }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "t", branch: "b1", mode: "incremental" }).catch(() => {});
+    expect(getPending()).toHaveLength(3);
+  });
+});
+
+describe("submitToQueue dedupe", () => {
+  it("returns the existing job instead of adding a second one", async () => {
+    const { initQueue, submitToQueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await startBlocker();
+    const first = submitToQueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(first).toMatchObject({ status: "queued", duplicateOfPending: false });
+    const second = submitToQueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(second.jobId).toBe(first.jobId);
+    expect(second.duplicateOfPending).toBe(true);
+    expect(getPending()).toHaveLength(1);
+  });
+
+  it("still rejects a non-duplicate at the depth cap", async () => {
+    process.env["SCRYBE_DAEMON_MAX_QUEUE_DEPTH"] = "1";
+    try {
+      const { initQueue, submitToQueue, _resetForTests } = await import("../src/daemon/queue.js");
+      _resetForTests();
+      initQueue({ pushEvent: vi.fn() });
+      await startBlocker();
+      expect(submitToQueue({ projectId: "p", sourceId: "s", branch: "b1" }).status).toBe("queued");
+      expect(submitToQueue({ projectId: "p", sourceId: "s", branch: "b2" }).status).toBe("rejected");
+    } finally {
+      delete process.env["SCRYBE_DAEMON_MAX_QUEUE_DEPTH"];
+    }
+  });
+});
+
+describe("deferActiveJobForMemory", () => {
+  it("frees the active slot and leaves nothing pending", async () => {
+    const { initQueue, enqueue, getQueueStats, deferActiveJobForMemory } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    const id = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" });
+    expect(getQueueStats()).toMatchObject({ active: 1, pending: 0 });
+    expect(deferActiveJobForMemory(id)).toBe(true);
+    expect(getQueueStats()).toMatchObject({ active: 0, pending: 0 });
+    expect(deferActiveJobForMemory(id)).toBe(false);
+  });
+});
