@@ -35,7 +35,7 @@ export const reindexAllTool: Tool<
   handler: async () => {
     const embErr = requireEmbedding();
     if (embErr) throw new Error(embErr);
-    const jobId = submitAllJob();
+    const jobId = submitAllJob({ priority: "on_demand" });
     return { job_id: jobId, status: "started", project_count: listProjects().length, mode: "incremental" };
   },
 };
@@ -74,7 +74,7 @@ export const reindexProjectTool: Tool<
     if (daemon.ok && !daemon.draining) {
       const client = DaemonClient.fromPidfile();
       if (client) {
-        const resp = await client.submitReindex({ projectId: project_id, sourceId: source_ids?.[0], branch, mode: m, contentRef: content_ref });
+        const resp = await client.submitReindex({ projectId: project_id, sourceId: source_ids?.[0], branch, mode: m, contentRef: content_ref, priority: "on_demand" });
         const job = resp.jobs[0];
         if (!job) throw new Error("Daemon returned no job");
         return {
@@ -91,7 +91,7 @@ export const reindexProjectTool: Tool<
     // In-process fallback (container / opted-out / daemon unavailable)
     const unavailable = daemonWriteUnavailableError(daemon);
     if (unavailable) throw unavailable;
-    const jobResult = submitJob(project_id, m, source_ids, branch, undefined, content_ref);
+    const jobResult = submitJob(project_id, m, source_ids, branch, undefined, content_ref, { priority: "on_demand" });
     if (typeof jobResult === "object" && "error" in jobResult) {
       throw new Error(`A reindex job is already running for this project (job: ${jobResult.job_id})`);
     }
@@ -130,7 +130,7 @@ export const reindexSourceTool: Tool<
     if (daemon.ok && !daemon.draining) {
       const client = DaemonClient.fromPidfile();
       if (client) {
-        const resp = await client.submitReindex({ projectId: project_id, sourceId: source_id, branch, mode: m, contentRef: content_ref });
+        const resp = await client.submitReindex({ projectId: project_id, sourceId: source_id, branch, mode: m, contentRef: content_ref, priority: "on_demand" });
         const job = resp.jobs[0];
         if (!job) throw new Error("Daemon returned no job");
         return {
@@ -147,7 +147,7 @@ export const reindexSourceTool: Tool<
 
     const unavailable = daemonWriteUnavailableError(daemon);
     if (unavailable) throw unavailable;
-    const sourceJobResult = submitSourceJob(project_id, source_id, m, branch, undefined, content_ref);
+    const sourceJobResult = submitSourceJob(project_id, source_id, m, branch, undefined, content_ref, { priority: "on_demand" });
     if (typeof sourceJobResult === "object" && "error" in sourceJobResult) {
       throw new Error(`A reindex job is already running for this project (job: ${sourceJobResult.job_id})`);
     }
@@ -268,7 +268,7 @@ export const indexEphemeralTool: Tool<
     if (daemon.ok && !daemon.draining) {
       const client = DaemonClient.fromPidfile();
       if (client) {
-        const resp = await client.submitReindex({ projectId: project_id, sourceId: resolvedSourceId, branch: ephemeralLabel, mode: "incremental", contentRef });
+        const resp = await client.submitReindex({ projectId: project_id, sourceId: resolvedSourceId, branch: ephemeralLabel, mode: "incremental", contentRef, priority: "on_demand" });
         const job = resp.jobs[0];
         if (!job) throw new Error("Daemon returned no job");
         const finalRow = await pollDaemonJob(client, job.jobId);
@@ -288,7 +288,7 @@ export const indexEphemeralTool: Tool<
     const unavailable = daemonWriteUnavailableError(daemon, "index_ephemeral");
     if (unavailable) throw unavailable;
 
-    const jobResult = submitSourceJob(project_id, resolvedSourceId, "incremental", ephemeralLabel, undefined, contentRef);
+    const jobResult = submitSourceJob(project_id, resolvedSourceId, "incremental", ephemeralLabel, undefined, contentRef, { priority: "on_demand" });
     if (typeof jobResult === "object" && "error" in jobResult) {
       throw new Error(`A reindex job is already running for this project (job: ${jobResult.job_id})`);
     }

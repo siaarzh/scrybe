@@ -95,6 +95,10 @@ export interface KickRequest {
    */
   contentRef?: string;
   mode?: "full" | "incremental";
+  /** on_demand for runs a person asked for (CLI index, MCP reindex tools); anything else is background. */
+  priority?: "on_demand" | "background";
+  /** False for `scrybe index --no-brake`. */
+  brake?: boolean;
 }
 
 export interface KickResponse {

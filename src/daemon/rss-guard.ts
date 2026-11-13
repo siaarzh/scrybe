@@ -98,6 +98,14 @@ export const MAX_RSS_HARD_BYTES = (() => {
   return mb * 1024 * 1024;
 })();
 
+/** Own-RSS level above which a running job parks itself: SCRYBE_BRAKE_PARK_RSS_MB, else the midpoint of the soft and hard ceilings (0 = never park). */
+export function resolveParkRssBytes(): number {
+  const mb = parseInt(process.env["SCRYBE_BRAKE_PARK_RSS_MB"] ?? "", 10);
+  if (Number.isFinite(mb) && mb > 0) return mb * 1024 * 1024;
+  if (MAX_RSS_SOFT_BYTES === 0 || MAX_RSS_HARD_BYTES === 0) return 0;
+  return Math.round((MAX_RSS_SOFT_BYTES + MAX_RSS_HARD_BYTES) / 2);
+}
+
 /**
  * Upper bound on how long a HEALTHY rss-guard restart can take, in ms.
  *

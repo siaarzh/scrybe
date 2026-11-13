@@ -6,6 +6,10 @@ import {
   markJobPaused, markJobResumed, markJobDeferredMemory,
 } from "./jobs-store.js";
 import type { PauseReason } from "./jobs-store.js";
+import { createBrakeGate, type BrakeGate } from "./brake-gate.js";
+import { getHostBrake, isHostBrakeEnabled, ThreadBudget, type JobPriority } from "./host-brake.js";
+import { getLocalModelThreads, isLocalModelLoaded, reloadLocalModel } from "./local-embedder.js";
+import { resolveIndexThreads } from "./util/ort-thread-cap.js";
 import { classifyLocalLoadError } from "./onboarding/validate-provider.js";
 import type { IndexMode, JobState, SourceTask } from "./types.js";
 
@@ -15,7 +19,40 @@ type StoredJob = JobState & {
   branch?: string;
   /** Git ref for content reads (e.g. "origin/dev"). When present, passed to indexSource as contentRef. */
   contentRef?: string;
+  /** on_demand: a run someone asked for (all cores until others need them); background: everything the daemon starts itself. */
+  priority?: JobPriority;
+  /** False for --no-brake: this run is never paused or capped. */
+  brake?: boolean;
 };
+
+export interface JobRunOptions {
+  priority?: JobPriority;
+  brake?: boolean;
+}
+
+/** Set by the daemon queue so a job over the memory park threshold can free its queue slot and wait for the restart. */
+let _parkHandler: { park(jobId: string): boolean; thresholdBytes: number } | undefined;
+export function setJobParkHandler(h: { park(jobId: string): boolean; thresholdBytes: number } | undefined): void {
+  _parkHandler = h;
+}
+
+function createJobGate(jobId: string, priority: JobPriority, brakeOn: boolean): BrakeGate | undefined {
+  if (!brakeOn || !isHostBrakeEnabled()) return undefined;
+  const brake = getHostBrake();
+  const fixed = resolveIndexThreads(0);
+  return createBrakeGate({
+    brake,
+    budget: new ThreadBudget({ cores: brake.cores, priority, ...(fixed > 0 && { fixedThreads: fixed }) }),
+    parkRssBytes: _parkHandler?.thresholdBytes,
+    hooks: {
+      pause: (reason) => { pauseJob(jobId, reason); },
+      resume: () => { resumeJob(jobId); },
+      park: _parkHandler ? () => _parkHandler!.park(jobId) : undefined,
+      loadedThreads: (modelId) => ({ loaded: isLocalModelLoaded(modelId), threads: getLocalModelThreads(modelId) }),
+      reloadThreads: reloadLocalModel,
+    },
+  });
+}
 
 const _jobs = new Map<string, StoredJob>();
 
@@ -92,6 +129,7 @@ function finalizeJobStatus(job: StoredJob): void {
 async function runTasks(jobId: string): Promise<void> {
   const job = _jobs.get(jobId);
   if (!job) return;
+  const gate = createJobGate(jobId, job.priority ?? "background", job.brake !== false);
 
   for (const task of job.tasks) {
     // Check shared abort signal before starting each task
@@ -137,6 +175,7 @@ async function runTasks(jobId: string): Promise<void> {
         // Join key for per-phase memory records (phase-log.jsonl) ↔ the job's
         // activity-span in daemon-log.jsonl.
         jobId,
+        gate,
         onProgress(report) {
           if (report.phase === "embed_start") {
             filesDone = 0;
@@ -204,7 +243,8 @@ export function submitJob(
   sourceIds?: string[],
   branch?: string,
   preJobId?: string,
-  contentRef?: string
+  contentRef?: string,
+  run?: JobRunOptions
 ): string | { error: "already_running"; job_id: string } {
   if (mode === "full" && !sourceIds?.length) {
     throw new Error("full reindex requires explicit source_ids");
@@ -246,6 +286,8 @@ export function submitJob(
     taskControllers,
     ...(branch && { branch }),
     ...(contentRef && { contentRef }),
+    ...(run?.priority && { priority: run.priority }),
+    ...(run?.brake === false && { brake: false }),
   };
 
   _jobs.set(job.job_id, job);
@@ -296,7 +338,8 @@ export function submitSourceJob(
   mode: IndexMode,
   branch?: string,
   preJobId?: string,
-  contentRef?: string
+  contentRef?: string,
+  run?: JobRunOptions
 ): string | { error: "already_running"; job_id: string } {
   const existingJobId = findRunningJobForProject(projectId);
   if (existingJobId) {
@@ -321,6 +364,8 @@ export function submitSourceJob(
     taskControllers,
     ...(branch && { branch }),
     ...(contentRef && { contentRef }),
+    ...(run?.priority && { priority: run.priority }),
+    ...(run?.brake === false && { brake: false }),
   };
 
   _jobs.set(job.job_id, job);
@@ -363,7 +408,7 @@ export function submitSourceJob(
 }
 
 /** Submit a background job to incrementally reindex all registered projects. */
-export function submitAllJob(): string {
+export function submitAllJob(run?: JobRunOptions): string {
   const controller = new AbortController();
 
   const job: StoredJob = {
@@ -378,8 +423,11 @@ export function submitAllJob(): string {
     current_project: undefined,
     controller,
     taskControllers: new Map(),
+    ...(run?.priority && { priority: run.priority }),
+    ...(run?.brake === false && { brake: false }),
   };
 
+  const allGate = createJobGate(job.job_id, run?.priority ?? "background", run?.brake !== false);
   _jobs.set(job.job_id, job);
   try {
     insertJob({
@@ -413,6 +461,7 @@ export function submitAllJob(): string {
       try {
         await indexProject(p.id, "incremental", {
           signal: controller.signal,
+          gate: allGate,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

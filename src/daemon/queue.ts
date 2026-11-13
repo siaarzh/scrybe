@@ -15,6 +15,7 @@ import { appendFileSync, existsSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "../config.js";
 import { submitJob, submitSourceJob, getJobStatus, deferJobForMemory } from "../jobs.js";
+import type { JobPriority } from "../host-brake.js";
 import { insertJob, updateJobStatus, cancelPendingGcJobs } from "../jobs-store.js";
 import { getProject, getSource, resolveEmbeddingConfig } from "../registry.js";
 import { diagEmit } from "./events.js";
@@ -52,6 +53,10 @@ export interface QueueRequest {
   mode?: IndexMode;
   type?: JobType;
   gcOptions?: { mode: "grace" | "purge" };
+  /** Defaults to background. on_demand runs start at all cores until other programs need them. */
+  priority?: JobPriority;
+  /** False for --no-brake: never pause or cap this run. */
+  brake?: boolean;
 }
 
 interface PendingItem extends QueueRequest {
@@ -291,7 +296,12 @@ function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" }
     x.branch === req.branch;
 
   for (const p of _pending) {
-    if (same(p) && (!wantFull || p.mode === "full")) return { jobId: p.jobId, status: "queued" };
+    if (same(p) && (!wantFull || p.mode === "full")) {
+      // A request someone asked for upgrades the queued run it folds into.
+      if (req.priority === "on_demand") p.priority = "on_demand";
+      if (req.brake === false) p.brake = false;
+      return { jobId: p.jobId, status: "queued" };
+    }
   }
   return null;
 }
@@ -438,9 +448,10 @@ function drain(): void {
     // reflects the span's interior instead of just start/end.
     const rssTracker = createSpanRssTracker(startSample.rssBytes);
 
+    const runOptions = { priority: item.priority ?? "background", ...(item.brake === false && { brake: false }) };
     const result = item.sourceId
-      ? submitSourceJob(item.projectId, item.sourceId, item.mode ?? "incremental", item.branch, item.jobId, item.contentRef)
-      : submitJob(item.projectId, item.mode ?? "incremental", undefined, item.branch, item.jobId, item.contentRef);
+      ? submitSourceJob(item.projectId, item.sourceId, item.mode ?? "incremental", item.branch, item.jobId, item.contentRef, runOptions)
+      : submitJob(item.projectId, item.mode ?? "incremental", undefined, item.branch, item.jobId, item.contentRef, runOptions);
 
     if (typeof result !== "string") {
       // jobs.ts says already_running — project added to active via an out-of-band submitJob call;

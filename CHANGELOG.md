@@ -17,10 +17,12 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 - `status` accepts an optional `tree` parameter, and `scrybe status --tree` shows indexed and total files by folder plus missing files.
 - Search results carry a short second text block naming any searched source or branch that is still building, paused, interrupted, behind or not indexed (none when the index is complete); searching a branch that was never indexed now says so instead of returning a silent empty list.
 - `SCRYBE_INDEX_THREADS` caps how many CPU threads the local embedding model uses.
+- Indexing backs off by itself: it pauses when other programs need the CPU, memory runs low or the machine runs hot, and resumes on its own (a long CPU-only pause still lets one small batch through every 10 minutes). A job that holds too much memory is parked and picked up again after the daemon restarts. `SCRYBE_HOST_BRAKE=0` or `scrybe index --no-brake` turns this off; `SCRYBE_BRAKE_PARK_RSS_MB` sets the parking level.
 - Jobs have a `paused` status, with the reason (`cpu`, `memory` or `heat`), shown in `reindex_status`, `list_jobs` and `queue_status`; `index_ephemeral` returns `status: "paused"` and `pause_reason` instead of a bare non-final status. A paused job still counts as active work, so the daemon is not shut down for being idle. Per-job progress (files total and done, chunks embedded) is kept in the job record and survives a restart.
 
 ### Changed
 
+- Background indexing with the local model uses at most half the CPU cores, and fewer while other programs are busy; a reindex you start yourself (`scrybe index`, the `reindex_*` and `index_ephemeral` tools) uses all cores until something else needs them.
 - Jobs interrupted by a daemon restart, and jobs parked for memory, are queued again when the daemon starts, picking up where the dead run stopped.
 - A reindex request that matches one already queued for the same project, source and branch is merged into it and returns that job's id, so repeated triggers no longer pile up duplicate jobs.
 - The git-fetch and ticket pollers no longer wait for a job to start, so one slow job can't stall polling for other projects.

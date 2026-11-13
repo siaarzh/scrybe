@@ -50,6 +50,8 @@ beforeEach(() => {
   process.env["SCRYBE_HYBRID"] = "true";
   // Disable reranking in tests — it requires Voyage and would fail without credentials
   process.env["SCRYBE_RERANK"] = "false";
+  // The host brake would pause indexing on a busy or low-memory test host; tests that exercise it turn it on.
+  process.env["SCRYBE_HOST_BRAKE"] = "0";
   // Clear module cache so config.ts is re-evaluated with fresh env vars
   vi.resetModules();
 });

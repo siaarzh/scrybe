@@ -80,8 +80,9 @@ async function runIndexViaDaemon(
   branch: string | undefined,
   detach: boolean,
   contentRef?: string,
+  noBrake = false,
 ): Promise<void> {
-  const resp = await client.submitReindex({ projectId, sourceId, branch, mode, contentRef });
+  const resp = await client.submitReindex({ projectId, sourceId, branch, mode, contentRef, priority: "on_demand", ...(noBrake && { brake: false }) });
   const job = resp.jobs[0];
   if (!job) throw new Error("Daemon returned no job");
 
@@ -414,8 +415,9 @@ export async function runCli(): Promise<void> {
     .option("--branch <name>", "Branch name to index (default: current HEAD for code sources)")
     .option("--content-ref <ref>", "Git ref to read content from (e.g. 'origin/dev'). When set, content is read from this ref while --branch remains the stored label. Defaults to --branch.")
     .option("--detach", "Submit to daemon and return immediately (prints job_id, no progress stream)", false)
+    .option("--no-brake", "Do not pause or slow this run when the machine is busy, low on memory or hot (same as SCRYBE_HOST_BRAKE=0)")
     .addHelpText("after", "\nExamples:\n  scrybe index -P myrepo\n  scrybe index -P myrepo -S primary,gitlab-issues\n  scrybe index --all\n  scrybe index -P myrepo -f -S primary\n  scrybe index -P myrepo --detach  # submit and exit (CI use)")
-    .action(async (opts: { projectId?: string; sourceIds?: string; all: boolean; full: boolean; incremental: boolean; branch?: string; contentRef?: string; detach: boolean }) => {
+    .action(async (opts: { projectId?: string; sourceIds?: string; all: boolean; full: boolean; incremental: boolean; branch?: string; contentRef?: string; detach: boolean; brake: boolean }) => {
       if (config.embeddingConfigError) { console.error(`[scrybe] ${config.embeddingConfigError}`); process.exit(1); }
       if (opts.all) {
         if (opts.projectId) console.warn("Warning: --project-id is ignored when --all is specified");
@@ -458,6 +460,7 @@ export async function runCli(): Promise<void> {
               opts.branch,
               opts.detach,
               opts.contentRef,
+              opts.brake === false,
             );
           } catch (err: unknown) {
             console.error(`[scrybe] ${err instanceof Error ? err.message : String(err)}`);

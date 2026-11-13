@@ -217,6 +217,17 @@ async function getPipeline(
 ): Promise<LoadedModel> {
   const cached = _pipelines.get(modelId);
   if (cached) return cached;
+  const loaded = await loadPipeline(modelId, onDownloadProgress, requestedThreads);
+  _pipelines.set(modelId, loaded);
+  return loaded;
+}
+
+/** Loads a pipeline without touching the cache. */
+async function loadPipeline(
+  modelId: string,
+  onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  requestedThreads?: number,
+): Promise<LoadedModel> {
   const { pipeline } = await getTransformers();
 
   // Track per-file byte progress to compute an aggregate percent across the
@@ -291,9 +302,7 @@ async function getPipeline(
   // clamp -- in both cases transformers.js pads to something other than
   // `maxSeqTokens`, so the backstop must not assume otherwise.
   const tokenizerTruncates = declaredIsUsable && declared <= MAX_TRUSTED_SEQ_TOKENS;
-  const loaded: LoadedModel = { extractor: p, maxSeqTokens, tokenizerTruncates, threads: applied ? threads : undefined };
-  _pipelines.set(modelId, loaded);
-  return loaded;
+  return { extractor: p, maxSeqTokens, tokenizerTruncates, threads: applied ? threads : undefined };
 }
 
 /**
@@ -339,14 +348,23 @@ function toVec(output: any, idx: number): number[] {
   return Array.from(output[idx].data as Float32Array);
 }
 
+export interface LocalBatchHooks {
+  /** Awaited before every micro-batch; may pause, or reload the model at a new thread count. */
+  beforeMicroBatch?: () => Promise<void>;
+  /** Thread count for the first load of the model. */
+  initialThreads?: number;
+}
+
 export async function embedLocalBatched(
   texts: string[],
   opts: LocalEmbedderOptions,
   batchSize = 64,
   onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  hooks?: LocalBatchHooks,
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
-  const { extractor, maxSeqTokens, tokenizerTruncates } = await getPipeline(opts.modelId, onDownloadProgress);
+  const first = await getPipeline(opts.modelId, onDownloadProgress, hooks?.initialThreads);
+  const { maxSeqTokens, tokenizerTruncates } = first;
   const passagePrefix = opts.prompt_template?.passage ?? "";
   const budget = resolveTokenBudget(maxSeqTokens);
   const results: number[][] = new Array(texts.length);
@@ -360,6 +378,9 @@ export async function embedLocalBatched(
     // and cost is the padded rectangle — so split into length-similar passes
     // that each stay inside the token budget rather than sending all rows at once.
     for (const group of planMicroBatches(batch, maxSeqTokens, budget)) {
+      await hooks?.beforeMicroBatch?.();
+      // A reload in the hook swaps the cached pipeline; always run the current one.
+      const extractor = (_pipelines.get(opts.modelId) ?? first).extractor;
       const output = await extractor(group.map((k) => batch[k]!), { pooling: "mean", normalize: true });
       for (let j = 0; j < group.length; j++) {
         results[i + group[j]!] = toVec(output, j);
@@ -398,8 +419,13 @@ export function resetLocalEmbedderCache(): void {
 
 export async function reloadLocalModel(modelId: string, threads: number): Promise<void> {
   if (!Number.isSafeInteger(threads) || threads < 1) throw new RangeError("threads must be a positive integer");
-  _pipelines.delete(modelId);
-  await getPipeline(modelId, undefined, threads);
+  // Load first, then swap, so a concurrent search keeps the old pipeline until the new one is ready.
+  const loaded = await loadPipeline(modelId, undefined, threads);
+  _pipelines.set(modelId, loaded);
+}
+
+export function isLocalModelLoaded(modelId: string): boolean {
+  return _pipelines.has(modelId);
 }
 
 export function getLocalModelThreads(modelId: string): number | undefined {

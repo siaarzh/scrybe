@@ -3,14 +3,14 @@ import { mkdir } from "fs/promises";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { closeDB } from "../branch-state.js";
-import { cancelAllJobs } from "../jobs.js";
+import { cancelAllJobs, setJobParkHandler } from "../jobs.js";
 import { checkAndMigrate } from "../schema-version.js";
 import { VERSION, config, warnOldEnvVars, markDaemonProcess } from "../config.js";
 import { writePidfile, removePidfile } from "./pidfile.js";
 import { acquireDataDirOwnership, releaseDataDirOwnership, acquireSpawnLock, releaseSpawnLock } from "./data-dir-lock.js";
 import type { AcquireResult } from "./data-dir-lock.js";
 import { startHttpServer, stopHttpServer, pushEvent, setDaemonState, setDraining, setClosing } from "./http-server.js";
-import { initQueue, submitToQueue, stopQueue, onQueueJobEvent, getActiveReindexCount } from "./queue.js";
+import { initQueue, submitToQueue, stopQueue, onQueueJobEvent, getActiveReindexCount, deferActiveJobForMemory } from "./queue.js";
 import { initWatcher, watchProject, stopWatcher } from "./watcher.js";
 import { initGitWatcher, watchGitProject, stopGitWatcher } from "./git-watcher.js";
 import { initFetchPoller, startFetchPoller, stopFetchPoller } from "./fetch-poller.js";
@@ -18,7 +18,7 @@ import { initTicketPoller, startTicketPoller, stopTicketPoller, ticketPollerOnHo
 import { onStateChange } from "./idle-state.js";
 import { diagEmit } from "./events.js";
 import { startMemSampler, stopMemSampler, MEM_SAMPLE_INTERVAL_MS } from "./mem-sampler.js";
-import { startRssGuard, stopRssGuard } from "./rss-guard.js";
+import { startRssGuard, stopRssGuard, resolveParkRssBytes } from "./rss-guard.js";
 import { startBuildIntegrityCheck, getOwnModulePath } from "./build-integrity.js";
 import { spawnDaemonDetached, describeDaemonMemoryCap } from "./spawn-detached.js";
 import { readCgroupMemoryStats } from "./cgroup-stats.js";
@@ -275,6 +275,8 @@ async function kickHandler(req: KickRequest): Promise<KickResponse> {
       branch: req.branch,
       contentRef: req.contentRef,
       mode: req.mode,
+      priority: req.priority === "on_demand" ? "on_demand" : "background",
+      ...(req.brake === false && { brake: false }),
     });
     return {
       jobId: result.jobId,
@@ -466,6 +468,7 @@ export async function runDaemon(): Promise<void> {
 
   // Wire queue → SSE ring buffer (must happen after startHttpServer exports pushEvent)
   initQueue({ pushEvent });
+  setJobParkHandler({ park: deferActiveJobForMemory, thresholdBytes: resolveParkRssBytes() });
 
   // After initQueue: closed jobs are re-enqueued here and their events need the emitter.
   reconcileJobsAtStartup(ownership, (ev) => {

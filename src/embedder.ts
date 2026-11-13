@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import type { EmbeddingConfig } from "./types.js";
-import { embedLocalBatched, embedLocalQuery, isLocalModelCached, type ModelDownloadProgress } from "./local-embedder.js";
+import { embedLocalBatched, embedLocalQuery, isLocalModelCached, type LocalBatchHooks, type ModelDownloadProgress } from "./local-embedder.js";
 
 // Default character limit proxy for token truncation (~4 chars/token, 8000 tokens).
 // Used for API providers (Voyage, OpenAI) that have large context windows.
@@ -173,9 +173,10 @@ export async function embedBatched(
   batchDelayMs: number,
   session?: HalvingSession,
   onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  hooks?: LocalBatchHooks,
 ): Promise<number[][]> {
   if (embConfig.provider_type === "local") {
-    return embedLocalBatched(texts, { modelId: embConfig.model, dimensions: embConfig.dimensions, prompt_template: embConfig.prompt_template, maxChars: embConfig.max_input_tokens !== undefined ? embConfig.max_input_tokens * 4 : undefined }, batchSize, onDownloadProgress);
+    return embedLocalBatched(texts, { modelId: embConfig.model, dimensions: embConfig.dimensions, prompt_template: embConfig.prompt_template, maxChars: embConfig.max_input_tokens !== undefined ? embConfig.max_input_tokens * 4 : undefined }, batchSize, onDownloadProgress, hooks);
   }
   const results: number[][] = [];
   for (let i = 0; i < texts.length; ) {
@@ -183,6 +184,7 @@ export async function embedBatched(
     if (i > 0 && batchDelayMs > 0) {
       await new Promise((r) => setTimeout(r, batchDelayMs));
     }
+    await hooks?.beforeMicroBatch?.();
     const batch = texts.slice(i, i + thisBatch);
     if (session) {
       results.push(...await embedWithHalving(batch, embConfig, session));

@@ -3,6 +3,7 @@ import { loadCursor, saveCursor, deleteCursor } from "./cursors.js";
 import { getPlugin } from "./plugins/index.js";
 import type { AnyChunk } from "./plugins/base.js";
 import { embedBatched, getCharCap, type HalvingSession } from "./embedder.js";
+import type { BrakeGate } from "./brake-gate.js";
 import { readEntry, writeEntry, computeProbeSize } from "./embed-batch-state.js";
 import {
   upsert,
@@ -97,6 +98,8 @@ export interface IndexOptions {
    * `daemon-log.jsonl`. Absent for direct CLI / wizard calls.
    */
   jobId?: string;
+  /** Host brake gate: pauses between batches when the machine is busy, and keeps the local model's thread budget. */
+  gate?: BrakeGate;
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -111,7 +114,7 @@ export async function indexSource(
   mode: IndexMode,
   options: IndexOptions = {}
 ): Promise<IndexResult> {
-  const { onScanProgress, onEmbedProgress, onProgress, onDownloadProgress, signal } = options;
+  const { onScanProgress, onEmbedProgress, onProgress, onDownloadProgress, signal, gate } = options;
 
   const project = getProject(projectId);
   if (!project) throw new Error(`Project '${projectId}' not found`);
@@ -499,7 +502,12 @@ export async function indexSource(
         let embedVectors: number[][] = [];
         if (toEmbed.length > 0) {
           const texts = toEmbed.map((c) => c.content);
-          embedVectors = await embedBatched(texts, embConfig, batchSize, batchDelayMs, halvingSession, dlProgressCb);
+          const localModel = embConfig.provider_type === "local" ? embConfig.model : undefined;
+          await gate?.beforeBatch(signal, localModel);
+          const hooks = gate
+            ? { beforeMicroBatch: () => gate.beforeBatch(signal, localModel), initialThreads: localModel ? gate.initialThreads() : undefined }
+            : undefined;
+          embedVectors = await embedBatched(texts, embConfig, batchSize, batchDelayMs, halvingSession, dlProgressCb, hooks);
         }
         // Bracket the embed call. For an API provider the poll timer also ticks
         // through the awaits; for the local provider the ONNX session runs as
