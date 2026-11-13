@@ -26,6 +26,32 @@ The daemon is a single-process, multi-project orchestrator. It holds one LanceDB
 
 ---
 
+## Background indexing and the host brake
+
+Indexing is deliberately polite: it never assumes it owns the machine. Before each embedding batch the indexer checks the host, and while another program needs the machine it holds the job as `paused` instead of competing with it. A paused job keeps its active slot and counts as active work, so the daemon does not idle out while one exists.
+
+| Signal | Pause | Resume |
+|---|---|---|
+| Other programs' CPU | more than 60% of all cores, averaged over 30 seconds | below 40% of all cores, held for 60 seconds |
+| Available memory | below max(1.5 GB, 10% of total RAM) | at least 1 GB above the pause level |
+| CPU temperature (Linux only) | 85 °C or hotter | 75 °C or cooler |
+
+- A pause lasts at least 30 seconds, so a brief reading cannot cause rapid flapping.
+- A pause caused by CPU alone still lets one small batch through after 10 minutes, so a permanently busy machine makes progress instead of starving.
+- Temperature is the hottest reading from a CPU sensor (`coretemp`, `k10temp`, `cpu_thermal`, `acpitz` or `zenpower`). Where no sensor is readable, heat never pauses anything.
+- Each pause records its reason on the job: `cpu` (machine busy), `memory` (low memory) or `heat` (machine hot). `reindex_status` and `list_jobs` show `paused` with the reason, and `queue_status` lists a paused job under `running`.
+- `SCRYBE_HOST_BRAKE=0` turns the whole brake off, and `scrybe index --no-brake` turns it off for one run.
+
+**Thread budget.** Background indexing with the local model uses at most half the CPU cores, and fewer while other programs are busy. A reindex you start yourself (`scrybe index`, the `reindex_*` tools, `index_ephemeral`) starts with all cores and drops to the background budget once other programs use more than a quarter of the cores. The count changes at most once a minute and only after the new value has held. `SCRYBE_INDEX_THREADS` fixes it instead.
+
+**Memory parking.** A running job that pushes the daemon's own memory past the parking level stops and records itself as `deferred_memory`; the daemon then restarts and re-queues the job, which resumes where it stopped. The level is `SCRYBE_BRAKE_PARK_RSS_MB`, or halfway between `SCRYBE_DAEMON_MAX_RSS_MB` and `SCRYBE_DAEMON_MAX_RSS_HARD_MB` when unset. Parking never happens in the first 10 minutes after daemon start, so every restart cycle does real work instead of looping. It is disabled when either daemon RSS ceiling is `0`. The daemon logs a `job.deferred` event when this happens.
+
+**Restarts and re-queues.** Jobs that were `queued`, `running` or `paused` when the daemon died are marked `interrupted` at the next start, and `deferred_memory` jobs are closed the same way; the closed jobs are then queued again as incremental runs, keeping their original git ref. Because a full run saves hashes per file, the new run resumes the dead one rather than starting over. A paused job is only re-queued when the daemon restarts; while the daemon stays up, it resumes in place.
+
+**Worker thread.** With a local embedding model, indexing inference runs in a separate worker thread instead of the daemon's main thread, so search stays responsive. On Linux the thread runs at the lowest CPU priority (`nice` 19), set before the model loads so its inference threads inherit it; on other platforms it runs at normal priority. The worker is stopped only between requests and never mid-inference, after 10 idle minutes (`SCRYBE_EMBED_WORKER_IDLE_MS`). Search keeps its own single-thread model session. The cost is one extra copy of the model in memory while indexing. `SCRYBE_EMBED_WORKER=0` runs indexing in the main thread instead.
+
+---
+
 ## Quick start
 
 ```bash
@@ -145,7 +171,7 @@ Key fields:
 
 SSE stream of `DaemonEvent` objects (`data: {...}\n\n`). The optional `since` query param replays buffered events (ring buffer, last 100) newer than the given ISO timestamp.
 
-Event types: `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `watcher.event`, `state.changed`, `watcher.unhealthy`, `pinned.changed`.
+Event types: `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `job.deferred`, `watcher.event`, `state.changed`, `watcher.unhealthy`, `pinned.changed`.
 
 ### `POST /kick`
 

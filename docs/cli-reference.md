@@ -220,9 +220,11 @@ No flags.
 
 ### `status`
 
-Without `--project-id`: shows a unified health layout — daemon state, version, DATA_DIR, and a registry summary (chunk count + last indexed per source, truncated to 5 by default).
+Without `--project-id`: shows a unified health layout — daemon state, version, DATA_DIR, a registry summary (chunk count + last indexed per source, truncated to 5 by default), and a Coverage section with one line per source and branch.
 
-With `--project-id`: prints full project JSON (sources, table names, last indexed timestamps, `branches_indexed`) and the data directory path (previous behavior, unchanged).
+With `--project-id`: prints full project JSON (sources, table names, last indexed timestamps, `branches_indexed`, `coverage`) and the data directory path.
+
+`--tree` prints per-folder indexed/total file counts and the files that are not indexed yet, for one code source. It takes `<project_id>:<source_id>`; use `--branch` to pick a branch (default: current HEAD) and `--depth` to fold deeper files into their ancestor folders (default 2, max 4). The `missing` list is capped at 50 paths; `missing_truncated` in JSON output marks that more were left out.
 
 | Flag | Required | Description |
 |------|----------|-------------|
@@ -231,12 +233,17 @@ With `--project-id`: prints full project JSON (sources, table names, last indexe
 | `--projects` | — | Hide daemon section, show only project registry |
 | `--all` | — | Show all projects (no truncation to 5) |
 | `--watch` | — | Live Ink dashboard (requires daemon) |
+| `--tree <project:source>` | — | Per-folder coverage for one code source |
+| `--branch <name>` | — | Branch for `--tree` (default: current HEAD) |
+| `--depth <number>` | — | Folder depth for `--tree` (default: 2, max: 4) |
 
 ```bash
 scrybe status
 scrybe status --json
 scrybe status --all
 scrybe status --project-id cmx-core
+scrybe status --tree cmx-core:primary --depth 3
+scrybe status --tree cmx-core:primary --branch dev --json
 ```
 
 **JSON shape (`--json`):**
@@ -252,9 +259,16 @@ scrybe status --project-id cmx-core
   },
   "projects": [
     { "id": "cmx-core", "sources": [{ "sourceId": "primary", "chunks": 12847, "lastIndexed": "..." }] }
+  ],
+  "coverage": [
+    { "project_id": "cmx-core", "source_id": "primary", "branch": "main", "kind": "code", "state": "complete", "indexed_sha": "abc123", "head_sha": "abc123", "last_indexed_at": 1763000000000, "age_ms": 120000 },
+    { "project_id": "cmx-core", "source_id": "primary", "branch": "dev", "kind": "code", "state": "paused", "pause_reason": "memory", "percent": 61, "job_id": "a4b8c2d1" },
+    { "project_id": "cmx-core", "source_id": "gitlab-issues", "branch": "*", "kind": "ticket", "state": "stale", "age_ms": 7200000 }
   ]
 }
 ```
+
+`coverage` has one entry per source and branch: `state` is `"complete"`, `"stale"`, `"building"` (with `percent`), `"paused"` (with `pause_reason`), `"interrupted"` or `"not_indexed"`. An entry may also carry `queued` when a reindex is waiting. When `--tree` is used, the JSON gains a `coverage_tree` object with `folders`, `missing` and optional `missing_truncated`.
 
 `mode` is `"on-demand"` (daemon shuts down after agents disconnect) or `"always-on"` (running via OS autostart with `SCRYBE_DAEMON_KEEP_ALIVE=1`). `gracePeriodRemainingMs` is `null` unless the daemon is in the idle grace window counting down to shutdown.
 
@@ -547,6 +561,7 @@ Index or reindex a project (all sources), specific sources, or all registered pr
 | `--full` | | Full reindex — clears and rebuilds from scratch. Requires `--source-ids` |
 | `--incremental` | | Only process changed files / updated issues since last run (default) |
 | `--branch <name>` | | Branch to index for code sources (default: current HEAD). Ignored for ticket sources. Errors if `<name>` is not a resolvable git ref (use `origin/<name>` for remote-only branches) |
+| `--no-brake` | | Do not pause or cap this run when the machine is busy, low on memory or hot. Applies to this run only; `SCRYBE_HOST_BRAKE=0` turns the brake off everywhere |
 | `--detach` | | Submit the job to the daemon and return immediately with the job_id (no progress stream). For CI/scripted use. |
 
 When the scrybe daemon is running, `scrybe index` routes the job through the daemon queue (serialised writes, no cross-process LanceDB conflicts). Use `SCRYBE_NO_AUTO_DAEMON=1` to force in-process mode.
@@ -572,6 +587,9 @@ scrybe index --project-id myrepo --source-ids primary --branch feat/my-feature
 
 # Submit to daemon and return job_id immediately (CI use)
 scrybe index --project-id myrepo --detach
+
+# Index at full speed even while the machine is busy
+scrybe index --project-id myrepo --source-ids primary --no-brake
 ```
 
 ---
@@ -1028,6 +1046,16 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 | `SCRYBE_RERANK_FETCH_MULTIPLIER` | `5` | Fetch this many extra results for reranking |
 | `SCRYBE_RERANK_BLEND_TOP3` | `0.75,0.25` | Retrieval,rerank blend weights for results at original rank ≤ 3 |
 | `SCRYBE_RERANK_BLEND_TAIL` | `0.40,0.60` | Retrieval,rerank blend weights for results at original rank ≥ 11 |
+
+### Indexing and the host brake
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SCRYBE_INDEX_THREADS` | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; invalid values are ignored with a warning |
+| `SCRYBE_HOST_BRAKE` | `1` | Set `0` to turn off pausing and thread capping everywhere. `scrybe index --no-brake` does the same for one run |
+| `SCRYBE_BRAKE_PARK_RSS_MB` | midpoint of the two daemon RSS ceilings | Own memory (MB) above which a running job parks itself so the daemon can restart and pick it up. Parking is off when either `SCRYBE_DAEMON_MAX_RSS_MB` or `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is `0` |
+| `SCRYBE_EMBED_WORKER` | `1` | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread |
+| `SCRYBE_EMBED_WORKER_IDLE_MS` | `600000` | How long (ms) the indexing worker thread stays idle before it is stopped and its copy of the model is released |
 
 ### Daemon and auto-gc
 

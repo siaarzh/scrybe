@@ -73,6 +73,8 @@ When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe uses an in-pr
 
 The model is downloaded on first use (~120 MB) and cached under `${DATA_DIR}/models/` (overridable via `SCRYBE_MODEL_CACHE_DIR`). Weights survive reinstalls and npx cache wipes; subsequent runs load from cache.
 
+With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. While indexing, that worker holds one extra copy of the model in memory; it is released after 10 idle minutes (`SCRYBE_EMBED_WORKER_IDLE_MS`). Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead.
+
 ### Choosing a local model
 
 The catalog also offers `jinaai/jina-embeddings-v2-base-code` (768d, ~155 MB), a model trained on code. To use it, add a local preset with `max_input_tokens: 512`, assign it to the code slot (and the text slot if you want one model for everything), then reindex every source: vectors from different models can't be mixed.
@@ -126,6 +128,11 @@ Used for `ticket` and other knowledge sources. Falls back to the code embedding 
 |--------------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `SCRYBE_SCAN_CONCURRENCY`      | `32`    | Parallel file hash workers during the scan phase. Increase on fast SSDs, decrease if hitting file-handle limits.                                                     |
 | `SCRYBE_EMBED_RETRY_DELAY_MS`  | `5000`  | Initial retry delay (ms) when the embedding API returns a 429. Doubles on each subsequent attempt (up to 5 total). Set to a lower value in test environments.        |
+| `SCRYBE_INDEX_THREADS`         | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; anything else is ignored with a warning. When unset, background indexing uses at most half the cores and a reindex you start yourself uses all of them. |
+| `SCRYBE_HOST_BRAKE`            | `1`     | Set `0` to turn off host-brake pausing and thread capping everywhere. `scrybe index --no-brake` turns it off for a single run. See [daemon.md](daemon.md#background-indexing-and-the-host-brake). |
+| `SCRYBE_BRAKE_PARK_RSS_MB`     | midpoint of `SCRYBE_DAEMON_MAX_RSS_MB` and `SCRYBE_DAEMON_MAX_RSS_HARD_MB` | Own RSS (MB) above which a running job parks itself so the daemon can restart and re-queue it. Parking is off when either daemon RSS ceiling is `0`. |
+| `SCRYBE_EMBED_WORKER`          | `1`     | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread. |
+| `SCRYBE_EMBED_WORKER_IDLE_MS`  | `600000` | How long (ms) the indexing worker thread stays idle before it is stopped and the model copy it holds is released. |
 
 ### `.scrybeignore`
 

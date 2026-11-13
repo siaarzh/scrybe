@@ -6,9 +6,15 @@ All tools are exposed via the `scrybe` MCP server. Call `list_projects` first to
 
 ### `status`
 
-Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, and API key presence. Lightweight, read-only — does not validate credentials. Use `doctor` for a full health check with remediation advice.
+Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, API key presence, and index coverage by source and branch. Lightweight, read-only — does not validate credentials. Use `doctor` for a full health check with remediation advice.
 
-No parameters.
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `tree` | object | | Optional per-folder coverage for one code source. Fields: `project_id` (string, required), `source_id` (string, required), `branch` (string, default: current HEAD), `depth` (integer 1–4, default `2`). |
+
+```json
+{ "tree": { "project_id": "myrepo", "source_id": "primary", "branch": "main", "depth": 3 } }
+```
 
 **Returns:**
 
@@ -28,6 +34,44 @@ No parameters.
 | `config_error` | boolean | `true` when the configuration is malformed or its selected presets are invalid. An unset credential environment variable is reported separately. |
 | `config_error_message` | string \| null | Error details when `config_error` is `true` |
 | `credential_error_message` | string \| null | Credential resolution error for a selected code or text preset, without hiding its model or provider |
+| `coverage` | array | One entry per source and branch — see below |
+| `coverage_tree` | object \| undefined | Present only when `tree` was requested: `{ folders, missing, missing_truncated? }`, or `{ error }` when the request is invalid |
+
+**Coverage entries.** Each entry is `{ project_id, source_id, branch, kind, state }`, where `kind` is `"code"` or `"ticket"`, plus:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `state` | `"complete"` \| `"stale"` \| `"building"` \| `"paused"` \| `"interrupted"` \| `"not_indexed"` | Index coverage of that source and branch |
+| `queued` | boolean | `true` when a reindex is waiting in the queue for it |
+| `percent` | number | Progress of a `building` or `paused` job, 0–100 |
+| `pause_reason` | `"cpu"` \| `"memory"` \| `"heat"` | Why it is paused: machine busy, low memory, or machine hot |
+| `job_id` | string | The `building` or `paused` job |
+| `indexed_sha` / `head_sha` | string \| null | Code only: the commit that was indexed and the branch's current commit |
+| `last_indexed_at` | number \| null | Code only: when it was last indexed |
+| `age_ms` | number | Age of the last successful index or fetch |
+
+The states mean: `complete` is up to date; `stale` is behind the branch or its tickets have not been fetched recently; `building` is being indexed now (with `percent`); `paused` was paused by the host brake (with `pause_reason`); `interrupted` was part of a full build that did not finish; `not_indexed` has nothing indexed yet, so searches return nothing for it.
+
+```json
+"coverage": [
+  { "project_id": "myrepo", "source_id": "primary", "branch": "main", "kind": "code", "state": "complete", "indexed_sha": "abc123", "head_sha": "abc123", "last_indexed_at": 1763000000000, "age_ms": 120000 },
+  { "project_id": "myrepo", "source_id": "primary", "branch": "dev", "kind": "code", "state": "paused", "pause_reason": "cpu", "percent": 42, "job_id": "a4b8c2d1" },
+  { "project_id": "myrepo", "source_id": "gitlab-issues", "branch": "*", "kind": "ticket", "state": "stale", "age_ms": 7200000 }
+]
+```
+
+**Coverage tree.** With `tree`, `coverage_tree` lists per-folder counts and the files that are not indexed yet. `depth` folds deeper files into their ancestor folders. `missing` is capped at 50 paths and carries `missing_truncated: true` when more were left out. It works for code sources only.
+
+```json
+"coverage_tree": {
+  "folders": [
+    { "path": "src", "indexed": 120, "total": 125 },
+    { "path": "src/auth", "indexed": 18, "total": 18 }
+  ],
+  "missing": ["src/legacy/old.ts", "src/new/not-yet-indexed.ts"],
+  "missing_truncated": false
+}
+```
 
 ---
 
@@ -381,6 +425,20 @@ Tuning knobs (`SCRYBE_HYBRID`, `SCRYBE_RRF_K`, `SCRYBE_RERANK*`) are documented 
 
 ---
 
+### Index note on search results
+
+When any searched source or branch is not fully indexed, `search_code` and `search_knowledge` add a second text block that starts `Index note:`. The first block is unchanged — the usual JSON array of results. The note names each incomplete source or branch (up to four, then `and N more`) and why it may be missing results: building with a percent, paused with a reason, interrupted mid-rebuild, behind its branch, stale, or not indexed.
+
+```
+Index note: myrepo/primary@dev is building (42%); myrepo/gitlab-issues is stale (last fetch 2 h ago); results may be missing or out of date.
+```
+
+There is no second block when every searched source and branch is complete.
+
+**Older clients.** A client that calls the private `/mcp/rpc` endpoint without the `X-Scrybe-Envelope: 1` request header gets the plain array and no envelope, so older clients keep working unchanged. The stdio server and `/mcp` always return the envelope. With the header, the result is `{ "scrybe_envelope": 1, "results": [...], "note": "..." }`, and `note` is omitted when the index is complete.
+
+---
+
 ### `search_code`
 
 Semantic search over indexed code sources in a project.
@@ -394,7 +452,7 @@ Semantic search over indexed code sources in a project.
 
 **Branch name resolution.** Scrybe accepts either short names (`dev`, `feat/example`) or qualified remote-tracking refs (`origin/dev`, `origin/feat/example`). The server resolves whichever form is actually stored — both HEAD and pinned branches are indexed under their plain short names (for a pinned branch the daemon reads content from the `origin/<branch>` ref but stores the index under the logical `<branch>` label). The `origin/`-qualified form is still accepted as a back-compat fallback for any legacy label. If neither form is indexed for a source, that source returns an empty result set. Set `SCRYBE_DEBUG_SEARCH=1` on the MCP server process to emit a debug line when a branch value cannot be resolved.
 
-**Returns:** array of `{ chunk_id, score, project_id, source_id, item_path, start_line, end_line, language, symbol_name, content, branches: string[] }`
+**Returns:** array of `{ chunk_id, score, project_id, source_id, item_path, start_line, end_line, language, symbol_name, content, branches: string[] }`, plus an optional `Index note` text block when coverage is incomplete (see [Index note on search results](#index-note-on-search-results)).
 
 - `source_id` — the source the chunk came from (e.g. `"primary"`).
 - `item_path` — relative file path within the source root, forward slashes (e.g. `"src/auth/login.ts"`).
@@ -414,7 +472,7 @@ Semantic search over indexed knowledge sources (GitLab issues, etc.).
 | `source_id` | string | | Limit to a specific source |
 | `item_types` | string[] | | Filter by item type. Known values: `"ticket"` (GitLab issue body), `"ticket_comment"` (individual issue comment). Example: `["ticket"]` returns only issue bodies; `["ticket_comment"]` returns only comments; omit to return both. |
 
-**Returns:** array of `{ project_id, source_id, item_path, item_url, item_type, author, timestamp, content, score, state, labels, assignees, milestone, confidential }`
+**Returns:** array of `{ project_id, source_id, item_path, item_url, item_type, author, timestamp, content, score, state, labels, assignees, milestone, confidential }`, plus an optional `Index note` text block when coverage is incomplete (see [Index note on search results](#index-note-on-search-results)).
 
 - `item_path` — provider slug identifying the chunk, e.g. `"issues/123"` (issue body) or `"issues/123#note_456"` (comment).
 - `item_url` — deep link back to the original in the provider (ref-less).
@@ -556,7 +614,15 @@ Get the status of a background reindex job. Checks the in-process job map first,
 
 Each entry in `tasks` has: `{ source_id, mode, status, phase, percent, files_scanned, chunks_prepared, started_at, finished_at, error }`
 
-`status` values: `"queued"`, `"running"`, `"done"`, `"failed"`, `"cancelled"`, `"interrupted"` (job was running when the daemon stopped/crashed; reconciled to this terminal state on the next start — rerun to recover)
+A job may also carry `pause_reason` (`"cpu"`, `"memory"` or `"heat"`) and `paused_at` while it is `paused`, and `files_total`, `files_done` and `chunks_embedded` as durable progress that survives a daemon restart.
+
+`status` values: `"queued"`, `"running"`, `"paused"`, `"deferred_memory"`, `"done"`, `"failed"`, `"cancelled"`, `"interrupted"`.
+
+- `"paused"` — indexing stopped itself because the machine is busy, low on memory, or hot; it resumes on its own. `pause_reason` says which.
+- `"deferred_memory"` — the job was parked because the daemon held too much memory. The next daemon start queues it again and it picks up where it stopped.
+- `"interrupted"` — the job was running when the daemon stopped or crashed; it is queued again on the next daemon start, and you can also rerun it yourself.
+
+A paused job still counts as active work, so the daemon does not shut itself down for being idle while one exists.
 
 Task `status` values: `"pending"`, `"running"`, `"done"`, `"failed"`, `"cancelled"`
 
@@ -592,6 +658,8 @@ Never creates a `pin_branches` entry and is invisible to the fetch-poller — ca
 
 **Returns:** `{ label, chunks_new, chunks_reused, duration_ms }` — `chunks_new` is the total chunks processed for the branch (embedded + already-existing chunks merely tagged onto it); a finer-grained `chunks_reused` split isn't tracked at this layer today, so it is currently always `0`.
 
+If the job is still paused when the tool's 10-minute wait runs out, the call returns `{ label, chunks_new: 0, chunks_reused: 0, duration_ms, status: "paused", pause_reason }` instead of reporting a failure. `pause_reason` is `"cpu"`, `"memory"` or `"heat"`. The job stays paused and resumes on its own when the machine is free; run the call again later to get its result.
+
 ---
 
 ### `drop_ephemeral`
@@ -618,7 +686,7 @@ Check what is currently running or queued in the reindex queue. Use this before 
 |-----------|------|----------|-------------|
 | `project_id` | string | | Filter to a specific project (omit for all projects) |
 
-**Returns:** `{ running: [...], queued: [...], awaiting_migration: [...] }` — each `running`/`queued` entry has `job_id`, `project_id`, `source_id`, `mode`, `started_at`/`queued_at`. `awaiting_migration` lists large local-embedder sources that need a manual full reindex after an embedding-config upgrade (small sources are auto-enqueued instead).
+**Returns:** `{ running: [...], queued: [...], awaiting_migration: [...] }` — each `running`/`queued` entry has `job_id`, `project_id`, `source_id`, `mode`, `started_at`/`queued_at`. A paused job is listed under `running`, with `status: "paused"` and its `pause_reason`. Entries may also carry `files_total`, `files_done` and `chunks_embedded` as progress. `awaiting_migration` lists large local-embedder sources that need a manual full reindex after an embedding-config upgrade (small sources are auto-enqueued instead).
 
 ---
 
@@ -630,7 +698,9 @@ List background reindex jobs from the durable SQLite store. Cross-process: shows
 |-----------|--------|----------|---------------------------------|
 | `status`  | string |          | Filter by job status (optional) |
 
-Accepted `status` values: `"queued"`, `"running"`, `"done"`, `"failed"`, `"cancelled"`, `"interrupted"`. Omit to return all jobs.
+Accepted `status` values: `"queued"`, `"running"`, `"paused"`, `"deferred_memory"`, `"done"`, `"failed"`, `"cancelled"`, `"interrupted"`. Omit to return all jobs.
+
+A paused job shows `status: "paused"` with `pause_reason` and `paused_at`. A job parked for memory shows `"deferred_memory"` and is queued again on the next daemon start. Jobs also carry `files_total`, `files_done` and `chunks_embedded` progress.
 
 **Returns:** `{ jobs[], count }`
 
@@ -687,9 +757,11 @@ List branches that have been indexed for a project's sources. Useful before call
 | `project_id` | string | ✓ | Project identifier |
 | `source_id` | string | | Limit to a specific source (omit for all sources) |
 
-**Returns:** array of `{ source_id, branches: string[] }`
+**Returns:** array of `{ source_id, branches: string[], full_build_incomplete: string[] }`
 
-Non-code sources (tickets) always show `["*"]` — they are branch-agnostic.
+Non-code sources (tickets) always show `["*"]` — they are branch-agnostic — and `full_build_incomplete` is empty for them.
+
+`full_build_incomplete` lists branches whose last full build started but has not finished, so their results may be partial until a later run completes. The branch is queued for another run on the next git-fetch poll, and the entry clears when a run of that branch finishes successfully.
 
 ---
 
