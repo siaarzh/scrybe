@@ -125,6 +125,24 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed w
     expect(client.state().starts).toBe(1);
   });
 
+  it("switches worker priority at most once per hold period, running on the current worker meanwhile", async () => {
+    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
+    let now = 1_000_000;
+    const client = new EmbedWorkerClient({ priorityHoldMs: 60_000, now: () => now });
+    await client.load(modelId, 1, true);
+    expect(client.state()).toMatchObject({ starts: 1, lowPriority: true });
+    await client.run(modelId, texts, false);
+    expect(client.state()).toMatchObject({ starts: 2, lowPriority: false });
+    now += 10_000;
+    expect(await client.run(modelId, texts, true)).toHaveLength(4);
+    await client.run(modelId, texts, false);
+    expect(client.state()).toMatchObject({ starts: 2, lowPriority: false });
+    now += 60_000;
+    await client.run(modelId, texts, true);
+    expect(client.state()).toMatchObject({ starts: 3, lowPriority: true });
+    await client.shutdown();
+  });
+
   it("reloads at a new thread count through the worker and reports it", async () => {
     const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
     const client = new EmbedWorkerClient();

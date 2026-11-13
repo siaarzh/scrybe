@@ -52,7 +52,13 @@ export interface EmbedWorkerState {
   tid: number | null;
 }
 
+/** Shortest gap between two priority switches; a switch inside it is held back and the request runs on the current worker. */
+const PRIORITY_SWITCH_HOLD_MS = 60_000;
+
 export class EmbedWorkerClient {
+  private readonly priorityHoldMs: number;
+  private readonly now: () => number;
+  private lastPrioritySwitch = -Infinity;
   private worker: Worker | undefined;
   private workerLow = false;
   private ready: Promise<void> | undefined;
@@ -69,6 +75,11 @@ export class EmbedWorkerClient {
   private starts = 0;
   private tid: number | null = null;
   private lowered = false;
+
+  constructor(opts: { priorityHoldMs?: number; now?: () => number } = {}) {
+    this.priorityHoldMs = opts.priorityHoldMs ?? PRIORITY_SWITCH_HOLD_MS;
+    this.now = opts.now ?? Date.now;
+  }
 
   state(): EmbedWorkerState {
     return { alive: !!this.worker, busy: !!this.pending, starts: this.starts, lowPriority: this.workerLow, lowered: this.lowered, tid: this.tid };
@@ -151,7 +162,10 @@ export class EmbedWorkerClient {
       if (requireModel !== undefined && (!this.worker || !this.models.has(requireModel))) return undefined;
       this.clearIdle();
       // Priority is fixed per worker (a lowered thread cannot raise itself again), so a change restarts it between requests.
-      if (this.worker && lowPriority !== undefined && this.workerLow !== lowPriority) await this.stop();
+      if (this.worker && lowPriority !== undefined && this.workerLow !== lowPriority && this.now() - this.lastPrioritySwitch >= this.priorityHoldMs) {
+        this.lastPrioritySwitch = this.now();
+        await this.stop();
+      }
       if (!this.worker) await this.start(lowPriority ?? false);
       const w = this.worker!;
       try {

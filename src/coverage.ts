@@ -73,9 +73,32 @@ function ticketIdleMs(): number {
   return value > 0 ? value : 60 * 60_000;
 }
 
+const GIT_CACHE_TTL_MS = 5_000;
+const _gitCache = new Map<string, { value: string | null; at: number }>();
+
+/** Git answers per source root and ref, reused for a few seconds so a burst of searches does not spawn git each time. */
+function cachedGit(key: string, read: () => string | null): string | null {
+  const now = Date.now();
+  const hit = _gitCache.get(key);
+  if (hit && now - hit.at < GIT_CACHE_TTL_MS) return hit.value;
+  const value = read();
+  _gitCache.set(key, { value, at: now });
+  for (const [k, v] of _gitCache) if (now - v.at >= GIT_CACHE_TTL_MS) _gitCache.delete(k);
+  return value;
+}
+
+/** Only for tests. */
+export function _clearCoverageGitCache(): void {
+  _gitCache.clear();
+}
+
+function headBranch(rootPath: string): string {
+  return cachedGit(JSON.stringify(["head", rootPath]), () => resolveBranchForPath(rootPath)) ?? "*";
+}
+
 function resolveCodeRef(rootPath: string, branch: string, pinned: Set<string>, head: string): string | null {
   const ref = pinned.has(branch) ? `origin/${branch}` : branch === head ? "HEAD" : branch;
-  return gitExec(["rev-parse", "--verify", ref], { cwd: rootPath });
+  return cachedGit(JSON.stringify(["sha", rootPath, ref]), () => gitExec(["rev-parse", "--verify", ref], { cwd: rootPath }));
 }
 
 type CoverageDb = ReturnType<typeof getDB>;
@@ -113,7 +136,7 @@ export function getCoverage(projectId?: string): CoverageEntry[] {
       if (source.source_config.type !== "code" && source.source_config.type !== "ticket") continue;
       const code = source.source_config.type === "code";
       const rootPath = code ? (source.source_config as { root_path: string }).root_path : "";
-      const head = code ? resolveBranchForPath(rootPath) : "*";
+      const head = code ? headBranch(rootPath) : "*";
       const pinned = new Set(source.pinned_branches ?? []);
       const branches = code
         ? [...new Set([head, ...pinned, ...listBranches(project.id, source.source_id), ...listFullBuildIncomplete(project.id, source.source_id)])].sort()
@@ -139,7 +162,7 @@ export function getSearchCoverage(
     if (opts.sourceIds && opts.sourceIds.length > 0 && !opts.sourceIds.includes(source.source_id)) continue;
     const code = wanted === "code";
     const rootPath = code ? (source.source_config as { root_path: string }).root_path : "";
-    const head = code ? resolveBranchForPath(rootPath) : "*";
+    const head = code ? headBranch(rootPath) : "*";
     let branch = head;
     if (code && opts.branch) branch = resolveBranchForSearch(project.id, source.source_id, opts.branch) ?? opts.branch;
     if (branch === "*" && code) continue;

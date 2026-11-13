@@ -308,7 +308,7 @@ Assign a named preset to a slot (`code`, `text`, or `rerank`). Returns `requires
 
 ### `add_source`
 
-Add an indexable source to a project and automatically enqueue an initial reindex. Returns a `job_id` you can poll with `reindex_status` or `queue_status` — no separate `reindex_source` call is needed. Embedding configuration is set globally via `add_embedding_preset` / `assign_preset` — see [Model tools](#model-tools).
+Add an indexable source to a project and automatically enqueue an initial reindex. Returns a `job_id` you can poll with `reindex_status` or `queue_status` — no separate `reindex_source` call is needed. If the daemon could not queue the reindex, the result has `status: "rejected"` and a `message` saying why (a full queue, or `quarantined: true` when daemon restarts kept interrupting that source); the source is still added, and `reindex_source` indexes it. Embedding configuration is set globally via `add_embedding_preset` / `assign_preset` — see [Model tools](#model-tools).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

@@ -99,6 +99,8 @@ export interface KickRequest {
   priority?: "on_demand" | "background";
   /** False for `scrybe index --no-brake`. */
   brake?: boolean;
+  /** True when a person started this run (daemon refresh, ignore wizard, add_source, init): never dropped by the re-queue quarantine. */
+  manual?: boolean;
 }
 
 export interface KickResponse {
@@ -110,6 +112,8 @@ export interface KickResponse {
     status?: "queued" | "running" | "rejected";
     queuePosition?: number;
     duplicateOfPending?: boolean;
+    /** Rejected because restarts kept interrupting this work; jobId is the job that gave up, not a new one. Absent for a full queue. */
+    quarantined?: boolean;
   }>;
 }
 

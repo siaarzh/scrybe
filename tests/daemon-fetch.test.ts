@@ -89,6 +89,30 @@ describe("fetch poller — backfill", () => {
       })
     );
   });
+
+  it("asks the queue to skip a never-finished branch while a job for it is live, and does not log a dropped request as changed", async () => {
+    const { enqueue } = await import("../src/daemon/queue.js");
+    vi.mocked(enqueue).mockImplementation((req) => { req.onDropped?.("active", "live-full"); return Promise.resolve("live-full"); });
+
+    const { addProject, addSource, updateSource, listProjects } = await import("../src/registry.js");
+    addProject({ id: "fp-live", description: "fetch-poller test" });
+    addSource("fp-live", {
+      source_id: "primary",
+      source_config: { type: "code", root_path: local.path, languages: ["typescript"] },
+    });
+    updateSource("fp-live", "primary", { pinned_branches: ["feat/example"] });
+
+    const pushEvent = vi.fn();
+    const { initFetchPoller, startFetchPoller } = await import("../src/daemon/fetch-poller.js");
+    initFetchPoller({ pushEvent });
+    startFetchPoller(listProjects());
+    await vi.waitUntil(() => vi.mocked(enqueue).mock.calls.length > 0, { timeout: 5_000, interval: 50 });
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ branch: "feat/example", skipIfActive: true }));
+    expect(pushEvent.mock.calls.some((c) => c[0].detail?.shaChanged)).toBe(false);
+    vi.mocked(enqueue).mockResolvedValue("job-fetch");
+  });
 });
 
 describe("fetch poller — SHA delta detection", () => {

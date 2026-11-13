@@ -238,6 +238,7 @@ export const addSourceTool: Tool<
     ok: boolean; project_id: string; source_id: string;
     job_id: string; status: string;
     queue_position?: number; duplicate_of_pending?: boolean;
+    quarantined?: boolean; message?: string;
   }
 > = {
   spec: {
@@ -318,9 +319,19 @@ export const addSourceTool: Tool<
           projectId: project_id,
           sourceId: source_id,
           mode: "incremental",
+          manual: true,
         });
         const job = resp.jobs[0];
         if (!job) throw new Error("Daemon returned no job");
+        if (job.status === "rejected") {
+          return {
+            ok: true, project_id, source_id, job_id: job.jobId, status: "rejected",
+            ...(job.quarantined && { quarantined: true }),
+            message: job.quarantined
+              ? `Reindex not queued: daemon restarts kept interrupting this source and job ${job.jobId} gave up. Run reindex_source to index it now.`
+              : "Reindex not queued: the daemon queue is full. Run reindex_source later.",
+          };
+        }
         return {
           ok: true,
           project_id,
@@ -356,8 +367,10 @@ export const addSourceTool: Tool<
     gitlab_project_id: opts.gitlabProjectId ? String(opts.gitlabProjectId) : undefined,
     gitlab_token: opts.gitlabToken ? String(opts.gitlabToken) : undefined,
   }),
-  formatCli: ({ project_id, source_id, job_id }) =>
-    `Added source '${source_id}' to project '${project_id}' — reindex job: ${job_id}`,
+  formatCli: ({ project_id, source_id, job_id, status, message }) =>
+    status === "rejected"
+      ? `Added source '${source_id}' to project '${project_id}' — ${message ?? "reindex not queued"}`
+      : `Added source '${source_id}' to project '${project_id}' — reindex job: ${job_id}`,
 };
 
 export const updateSourceTool: Tool<

@@ -1066,7 +1066,8 @@ export async function runCli(): Promise<void> {
       const { readPidfile } = await import("./daemon/pidfile.js");
       const pidData = readPidfile();
       if (!pidData || pidData.port <= 0) { console.error("Daemon is not running (no pidfile or port not yet bound)."); process.exit(1); }
-      const body: Record<string, string> = {};
+      // The git hook calls the hidden `daemon kick`, so only a person reaches this command.
+      const body: Record<string, string | boolean> = { manual: true };
       if (opts.projectId) body["projectId"] = opts.projectId;
       if (opts.sourceId) body["sourceId"] = opts.sourceId;
       if (opts.branch) body["branch"] = opts.branch;

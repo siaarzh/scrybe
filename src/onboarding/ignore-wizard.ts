@@ -165,9 +165,14 @@ export async function runIgnoreWizard(): Promise<void> {
           projectId: selectedProjectId,
           sourceId: selectedSourceId,
           mode: "incremental",
+          manual: true,
         });
         const job = resp.jobs[0];
-        if (job) {
+        if (job?.quarantined) {
+          p.log.warn(`Daemon dropped the reindex: restarts kept interrupting this source (job ${job.jobId} gave up). Run manually: scrybe index -P ${selectedProjectId} -S ${selectedSourceId}`);
+        } else if (job?.status === "rejected") {
+          p.log.warn(`Daemon queue is full. Run manually: scrybe index -P ${selectedProjectId} -S ${selectedSourceId}`);
+        } else if (job) {
           p.log.success(`Enqueued reindex job ${job.jobId}.`);
         } else {
           p.log.warn("Daemon returned no job — run manually: scrybe index -P " + selectedProjectId + " -S " + selectedSourceId);

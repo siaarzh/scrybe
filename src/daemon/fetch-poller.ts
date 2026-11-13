@@ -190,14 +190,16 @@ async function pollProject(ps: PollerState): Promise<void> {
       }
       // Never indexed, or a full build that never finished — preserve neverIndexed semantics.
       // branch = logical label (e.g. "dev"); contentRef = remote-tracking ref for content reads.
-      await enqueueDetached({
+      // A live full build has the same shape, so a job running or paused for this branch makes the request redundant.
+      const dropped = await enqueueDetached({
         projectId: ps.projectId,
         sourceId: ps.sourceId,
         branch,
         contentRef: remoteBranch,
         mode: "incremental",
+        skipIfActive: true,
       }, (err) => warnEnqueueFailed(ps.projectId, branch, err));
-      changed.push(branch);
+      if (!dropped) changed.push(branch);
       deltasFound++;
       continue;
     }
@@ -216,14 +218,14 @@ async function pollProject(ps: PollerState): Promise<void> {
           detail: { phase: "fetch-poller", outOfBandFetch: true, branch: remoteBranch, lastSha: lastIndexedSha, shaAfter },
         });
       }
-      await enqueueDetached({
+      const dropped = await enqueueDetached({
         projectId: ps.projectId,
         sourceId: ps.sourceId,
         branch,
         contentRef: remoteBranch,
         mode: "incremental",
       }, (err) => warnEnqueueFailed(ps.projectId, branch, err));
-      changed.push(branch);
+      if (!dropped) changed.push(branch);
       deltasFound++;
     }
   }

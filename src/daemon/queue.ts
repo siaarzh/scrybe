@@ -59,7 +59,16 @@ export interface QueueRequest {
   brake?: boolean;
   /** Set when the start-up reconcile re-queues a dead job; stored on the new row. */
   requeueAttempt?: number;
+  /** A person started this run (daemon refresh, ignore wizard, add_source, init); the re-queue quarantine never drops it. */
+  manual?: boolean;
+  /** Drop the request while a job for the same project, source and branch is running or paused here. */
+  skipIfActive?: boolean;
+  /** Called synchronously when `enqueue` drops the request; `jobId` is the job that caused the drop. */
+  onDropped?: (reason: DropReason, jobId: string) => void;
 }
+
+/** Why `enqueue` dropped a request instead of queueing it. */
+export type DropReason = "quarantined" | "active";
 
 interface PendingItem extends QueueRequest {
   jobId: string;
@@ -243,8 +252,16 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
 export function enqueue(req: QueueRequest): Promise<string> {
   const covering = findCoveringJob(req);
   if (covering) return Promise.resolve(covering.jobId);
+  const activeId = req.skipIfActive ? findActiveJob(req) : null;
+  if (activeId) {
+    req.onDropped?.("active", activeId);
+    return Promise.resolve(activeId);
+  }
   const quarantinedBy = findQuarantine(req);
-  if (quarantinedBy) return Promise.resolve(quarantinedBy);
+  if (quarantinedBy) {
+    req.onDropped?.("quarantined", quarantinedBy);
+    return Promise.resolve(quarantinedBy);
+  }
 
   // Check queue depth cap before accepting
   if (MAX_QUEUE_DEPTH > 0 && _pending.length >= MAX_QUEUE_DEPTH) {
@@ -317,12 +334,26 @@ function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" }
   return null;
 }
 
+/** A running or paused reindex here for the same project, source and branch, whatever git ref it reads. */
+function findActiveJob(req: QueueRequest): string | null {
+  if ((req.type ?? "reindex") !== "reindex") return null;
+  for (const e of _active.values()) {
+    if ((e.type ?? "reindex") === "reindex" && e.projectId === req.projectId && e.sourceId === req.sourceId && e.branch === req.branch) {
+      return e.jobId;
+    }
+  }
+  return null;
+}
+
+/** Quarantines already logged, one entry per job that gave up and piece of work. */
+let _quarantineWarned = new Set<string>();
+
 /**
  * For a background reindex request whose work the start-up reconcile recently gave up on, the job id that gave up.
- * On-demand requests and the reconcile's own re-queues are never dropped.
+ * On-demand and person-started requests and the reconcile's own re-queues are never dropped.
  */
 function findQuarantine(req: QueueRequest): string | null {
-  if ((req.type ?? "reindex") !== "reindex" || req.priority === "on_demand" || req.requeueAttempt !== undefined) return null;
+  if ((req.type ?? "reindex") !== "reindex" || req.priority === "on_demand" || req.manual || req.requeueAttempt !== undefined) return null;
   let jobId: string | null;
   try {
     jobId = findRequeueQuarantine(req);
@@ -330,6 +361,9 @@ function findQuarantine(req: QueueRequest): string | null {
     return null;
   }
   if (!jobId) return null;
+  const warnKey = JSON.stringify([jobId, req.projectId, req.sourceId ?? null, req.branch ?? null, req.contentRef ?? null]);
+  if (_quarantineWarned.has(warnKey)) return jobId;
+  _quarantineWarned.add(warnKey);
   emit({
     ts: new Date().toISOString(),
     level: "warn",
@@ -377,6 +411,22 @@ export function getPending(): Array<{ jobId: string; projectId: string; sourceId
   }));
 }
 
+/**
+ * Active jobs the shutdown drain waits for: everything active except paused reindex jobs,
+ * which the next start re-queues anyway.
+ */
+export function getDrainBlockingCounts(): { active: number; reindex: number } {
+  let active = 0;
+  let reindex = 0;
+  for (const entry of _active.values()) {
+    const isReindex = (entry.type ?? "reindex") === "reindex";
+    if (isReindex && getJobStatus(entry.jobId)?.status === "paused") continue;
+    active++;
+    if (isReindex) reindex++;
+  }
+  return { active, reindex };
+}
+
 /** Drain all pending items and stop all watch timers. Call on daemon shutdown. */
 export function stopQueue(): void {
   for (const entry of _active.values()) clearInterval(entry.timer);
@@ -384,6 +434,7 @@ export function stopQueue(): void {
 
   for (const item of _pending) item.reject(new Error("Queue stopped"));
   _pending = [];
+  _quarantineWarned = new Set();
 }
 
 /** Only for tests — resets module-level state so each test starts clean. */

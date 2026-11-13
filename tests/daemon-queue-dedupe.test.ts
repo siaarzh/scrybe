@@ -186,8 +186,9 @@ describe("work the start-up reconcile gave up on", () => {
     expect(getPending()).toHaveLength(0);
     expect(getQueueStats().active).toBe(0);
     expect(listJobRows()).toHaveLength(1);
+    expect(submitToQueue(WORK)).toMatchObject({ quarantined: true });
     const dropped = pushEvent.mock.calls.map((c) => c[0]).filter((e) => e.detail?.dropped);
-    expect(dropped).toHaveLength(2);
+    expect(dropped).toHaveLength(1);
     expect(dropped[0]).toMatchObject({ event: "watcher.event", projectId: "p", sourceId: "s", branch: "dev" });
     expect(dropped[0].detail).toMatchObject({ contentRef: "origin/dev", quarantinedBy: gaveUp });
   });
@@ -199,6 +200,39 @@ describe("work the start-up reconcile gave up on", () => {
     const r = submitToQueue({ ...WORK, priority: "on_demand" });
     expect(r.status).not.toBe("rejected");
     expect(r.quarantined).toBeUndefined();
+  });
+
+  it("lets a person-started background request through", async () => {
+    const { initQueue, submitToQueue } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await giveUp();
+    const r = submitToQueue({ ...WORK, manual: true });
+    expect(r.status).not.toBe("rejected");
+    expect(r.quarantined).toBeUndefined();
+  });
+
+  it("tells the caller of enqueue that the request was dropped", async () => {
+    const { initQueue, enqueue } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await giveUp();
+    const onDropped = vi.fn();
+    await enqueue({ ...WORK, onDropped });
+    expect(onDropped).toHaveBeenCalledWith("quarantined", "killer");
+  });
+
+  it("lifts after a done run of the same source and branch that read a different git ref", async () => {
+    const { initQueue, submitToQueue } = await import("../src/daemon/queue.js");
+    const { insertJob, findRequeueQuarantine } = await import("../src/jobs-store.js");
+    initQueue({ pushEvent: vi.fn() });
+    await giveUp();
+    const t = Date.now();
+    insertJob({
+      job_id: "ok-local", project_id: "p", source_id: "s", branch: "dev", content_ref: null, mode: "incremental",
+      status: "done", phase: null, queued_at: t, started_at: t, finished_at: t + 1, error_message: null,
+      origin: "cli", type: "reindex", result: null,
+    });
+    expect(findRequeueQuarantine(WORK)).toBeNull();
+    expect(submitToQueue(WORK).status).not.toBe("rejected");
   });
 
   it("lifts after a done run of the same work, or after six hours", async () => {
@@ -222,6 +256,35 @@ describe("work the start-up reconcile gave up on", () => {
     });
     expect(findRequeueQuarantine(WORK)).toBeNull();
     expect(submitToQueue(WORK).status).not.toBe("rejected");
+  });
+});
+
+describe("skipIfActive", () => {
+  it("drops the request while a job for the same source and branch is running, whatever ref it reads", async () => {
+    const { initQueue, enqueue, getPending } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    const running = await enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "full" });
+    const onDropped = vi.fn();
+    expect(await enqueue({ projectId: "p", sourceId: "s", branch: "b", contentRef: "origin/b", mode: "incremental", skipIfActive: true, onDropped })).toBe(running);
+    expect(onDropped).toHaveBeenCalledWith("active", running);
+    expect(getPending()).toHaveLength(0);
+    // Without the flag, or for another branch, the request still queues.
+    enqueue({ projectId: "p", sourceId: "s", branch: "other", mode: "incremental", skipIfActive: true }).catch(() => {});
+    enqueue({ projectId: "p", sourceId: "s", branch: "b", mode: "incremental" }).catch(() => {});
+    expect(getPending()).toHaveLength(2);
+  });
+});
+
+describe("shutdown drain counts", () => {
+  it("leaves paused reindex jobs out of what the drain waits for", async () => {
+    const { initQueue, enqueue, getDrainBlockingCounts, getQueueStats } = await import("../src/daemon/queue.js");
+    const { getJobStatus } = await import("../src/jobs.js");
+    initQueue({ pushEvent: vi.fn() });
+    await enqueue({ projectId: "p1", sourceId: "s", mode: "incremental" });
+    expect(getDrainBlockingCounts()).toEqual({ active: 1, reindex: 1 });
+    vi.mocked(getJobStatus).mockReturnValue({ status: "paused" } as ReturnType<typeof getJobStatus>);
+    expect(getQueueStats().active).toBe(1);
+    expect(getDrainBlockingCounts()).toEqual({ active: 0, reindex: 0 });
   });
 });
 

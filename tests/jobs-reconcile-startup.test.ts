@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -110,6 +110,73 @@ describe("reconcileOrphanedJobs with a valid but empty registry", () => {
     const res = reconcileOrphanedJobs(CUTOFF);
     expect(res).toMatchObject({ interrupted: 0, cancelled: 1 });
     expect(getJobRow("empty-reg-old")!.status).toBe("cancelled");
+  });
+});
+
+describe("POST /kick for work the reconcile gave up on", () => {
+  it("reports a background kick as quarantined and lets a person-started one through", async () => {
+    const dir = process.env["SCRYBE_DATA_DIR"]!;
+    writeFileSync(join(dir, "projects.json"), JSON.stringify([{
+      id: "p", description: "", sources: [{ source_id: "s", source_config: { type: "code", root_path: "/nowhere", languages: [] } }],
+    }]), "utf8");
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const t = Date.now();
+    insertJob({
+      job_id: "killer", project_id: "p", source_id: "s", branch: "dev", mode: "incremental", status: "running",
+      phase: null, queued_at: t - 10, started_at: t - 10, finished_at: null, error_message: null,
+      origin: "daemon", type: "reindex", result: null, requeue_attempt: 2,
+    });
+    expect(reconcileOrphanedJobs(t).requeueSkipped).toBe(1);
+
+    const { initQueue, stopQueue } = await import("../src/daemon/queue.js");
+    const { kickHandler } = await import("../src/daemon/main.js");
+    initQueue({ pushEvent: () => {} });
+    try {
+      const hook = await kickHandler({ projectId: "p", sourceId: "s", branch: "dev" });
+      expect(hook.jobs[0]).toMatchObject({ jobId: "killer", status: "rejected", quarantined: true });
+      const person = await kickHandler({ projectId: "p", sourceId: "s", branch: "dev", manual: true });
+      expect(person.jobs[0]!.status).not.toBe("rejected");
+      expect(person.jobs[0]).not.toHaveProperty("quarantined");
+    } finally {
+      stopQueue();
+    }
+  });
+});
+
+describe("job pruning", () => {
+  it("runs at once and then on every interval", async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduleJobPrune } = await import("../src/daemon/main.js");
+      const prune = vi.fn();
+      const stop = scheduleJobPrune(prune, 1000);
+      expect(prune).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(2500);
+      expect(prune).toHaveBeenCalledTimes(3);
+      stop();
+      vi.advanceTimersByTime(5000);
+      expect(prune).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a recent row the quarantine reads and drops old finished rows", async () => {
+    const { insertJob, pruneOldJobs, getJobRow } = await import("../src/jobs-store.js");
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const mk = (job_id: string, status: "done" | "interrupted", finished_at: number, error_message: string | null = null) => insertJob({
+      job_id, project_id: "p", source_id: "s", branch: null, mode: "incremental", status,
+      phase: null, queued_at: finished_at - 1, started_at: finished_at - 1, finished_at, error_message,
+      origin: "daemon", type: "reindex", result: null,
+    });
+    mk("limit", "interrupted", now - 60_000, "interrupted by daemon restart; not re-queued after repeated interruptions");
+    // More than the 1000 newest rows, so the age cut applies to the old ones.
+    for (let i = 0; i < 1001; i++) mk(`recent-${i}`, "done", now - 2 * 60_000 - i);
+    mk("old", "done", now - 40 * day);
+    pruneOldJobs();
+    expect(getJobRow("limit")).not.toBeNull();
+    expect(getJobRow("old")).toBeNull();
   });
 });
 

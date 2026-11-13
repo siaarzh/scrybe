@@ -242,29 +242,39 @@ function fullResumeMode(projectId: string, source: Source, rowBranch: string | n
   const root = cfg.type === "code" ? String(cfg["root_path"] ?? "") : "";
   const branch = cfg.type !== "code" ? "*" : rowBranch ?? (root ? resolveBranchForPath(root) : "*");
   const state = getBranchBuildState(projectId, source.source_id, branch);
-  if (state?.full_started_at != null) return state.full_wiped_at != null ? "incremental" : "full";
+  if (state?.full_started_at != null) {
+    // An older binary sharing the data dir can leave a wipe stamp from an earlier run.
+    const wiped = state.full_wiped_at != null && state.full_wiped_at >= state.full_started_at;
+    return wiped ? "incremental" : "full";
+  }
   if (startedAt != null && state?.last_indexed_at != null && state.last_indexed_at >= startedAt) return null;
   return "full";
 }
 
 /**
  * The job that gave up on this work less than `REQUEUE_QUARANTINE_MS` ago, or null.
- * A later `done` run of the same work lifts it.
+ * A later `done` run of the same project, source and branch lifts it, whatever git ref that run read.
  */
 export function findRequeueQuarantine(
   work: { projectId: string; sourceId?: string; branch?: string; contentRef?: string },
   now = Date.now(),
 ): string | null {
-  const row = getDB().prepare(`
-    SELECT job_id, status, finished_at FROM jobs
+  const db = getDB();
+  const row = db.prepare(`
+    SELECT job_id, finished_at FROM jobs
     WHERE project_id=? AND source_id IS ? AND branch IS ? AND content_ref IS ? AND type='reindex'
-      AND (status='done' OR (status='interrupted' AND error_message=?))
+      AND status='interrupted' AND error_message=?
     ORDER BY finished_at DESC LIMIT 1
   `).get(
     work.projectId, work.sourceId ?? null, work.branch ?? null, work.contentRef ?? null, REQUEUE_LIMIT_MESSAGE,
-  ) as { job_id: string; status: string; finished_at: number | null } | undefined;
-  if (!row || row.status === "done" || row.finished_at == null) return null;
-  return now - row.finished_at < REQUEUE_QUARANTINE_MS ? row.job_id : null;
+  ) as { job_id: string; finished_at: number | null } | undefined;
+  if (!row || row.finished_at == null || now - row.finished_at >= REQUEUE_QUARANTINE_MS) return null;
+  const done = db.prepare(`
+    SELECT 1 FROM jobs
+    WHERE project_id=? AND source_id IS ? AND branch IS ? AND type='reindex' AND status='done' AND finished_at >= ?
+    LIMIT 1
+  `).get(work.projectId, work.sourceId ?? null, work.branch ?? null, row.finished_at);
+  return done ? null : row.job_id;
 }
 
 /**
@@ -319,7 +329,11 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
       UPDATE jobs SET status='cancelled', error_message='project no longer exists (zombie cleanup)', finished_at=?
       WHERE ((${pending}) OR (${deferred})) AND ${removed}
     `).run(now, beforeEpochMs, beforeEpochMs, ...idParams) as unknown as { changes: number };
-    toRequeue = toRequeue.filter((row) => !row.source_id || sourcesByProject.get(row.project_id)?.has(row.source_id));
+    toRequeue = toRequeue.filter((row) => {
+      // A whole-project full request that never started was refused (full needs a source), so it is only closed.
+      if (!row.source_id) return !(row.mode === "full" && row.started_at == null);
+      return sourcesByProject.get(row.project_id)?.has(row.source_id) ?? false;
+    });
     const byWork = new Map<string, JobRow[]>();
     for (const row of toRequeue) {
       const key = workKey(row.project_id, row.source_id, row.branch, row.content_ref);

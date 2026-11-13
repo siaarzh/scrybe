@@ -403,7 +403,7 @@ async function runPoller(ps: TicketPollerState): Promise<void> {
 }
 
 async function pollTicketSource(ps: TicketPollerState): Promise<void> {
-  await enqueueDetached({
+  const dropped = await enqueueDetached({
     projectId: ps.projectId,
     sourceId: ps.sourceId,
     mode: "incremental",
@@ -420,7 +420,7 @@ async function pollTicketSource(ps: TicketPollerState): Promise<void> {
     level: "info",
     event: "watcher.event",
     projectId: ps.projectId,
-    detail: { phase: "ticket-poller", sourceId: ps.sourceId, enqueued: true },
+    detail: { phase: "ticket-poller", sourceId: ps.sourceId, enqueued: !dropped, ...(dropped && { dropped }) },
   });
 
   if (process.env["SCRYBE_DEBUG_TICKET_POLLER"] === "1") {

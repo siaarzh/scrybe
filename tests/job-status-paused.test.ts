@@ -132,6 +132,26 @@ describe("paused job status", () => {
     expect(modes).toEqual({ wiped: "incremental", started: "full", unreached: "full", stale: "full" });
   });
 
+  it("closes a whole-project full request that never started without re-queueing it", async () => {
+    const { insertJob, getJobRow, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    insertJob(row("refused", { source_id: null, branch: null, mode: "full", status: "queued", started_at: null }));
+    const res = reconcileOrphanedJobs(CUTOFF);
+    expect(res.interrupted).toBe(1);
+    expect(res.requeue).toEqual([]);
+    expect(getJobRow("refused")).toMatchObject({ status: "interrupted", error_message: "interrupted by daemon restart" });
+  });
+
+  it("treats a wipe stamp older than the current full run's start as not wiped", async () => {
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const { getDB, setFullStartedAt, setFullWipedAt } = await import("../src/branch-state.js");
+    // An earlier run wiped and died; a binary that does not know the wipe column then started a new full run.
+    setFullStartedAt("live", "code", "main", CUTOFF - 100);
+    setFullWipedAt("live", "code", "main", CUTOFF - 99);
+    getDB().prepare("UPDATE branch_state SET full_started_at=? WHERE project_id='live'").run(CUTOFF - 9);
+    insertJob(row("f1", { mode: "full" }));
+    expect(reconcileOrphanedJobs(CUTOFF).requeue).toEqual([expect.objectContaining({ branch: "main", mode: "full" })]);
+  });
+
   it("merges rows for the same project, source and branch into one re-enqueue", async () => {
     const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
     insertJob(row("m1"));

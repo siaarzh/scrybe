@@ -65,12 +65,34 @@ describe("ticket poller with jobs that never start", () => {
     const polled = new Set(vi.mocked(enqueue).mock.calls.map((c) => c[0].projectId));
     expect(polled).toEqual(new Set(["a", "b", "c"]));
   });
+
+  it("does not log a dropped request as enqueued", async () => {
+    const { enqueue } = await import("../src/daemon/queue.js");
+    vi.mocked(enqueue).mockImplementation((req) => { req.onDropped?.("quarantined", "gave-up"); return Promise.resolve("gave-up"); });
+    const pushEvent = vi.fn();
+    const { initTicketPoller, startTicketPoller } = await import("../src/daemon/ticket-poller.js");
+    initTicketPoller({ pushEvent });
+    startTicketPoller([project("a", "a.example.com")]);
+    await vi.advanceTimersByTimeAsync(1100);
+
+    const polls = pushEvent.mock.calls.map((c) => c[0].detail).filter((d) => d?.phase === "ticket-poller" && "enqueued" in d);
+    expect(polls.length).toBeGreaterThan(0);
+    expect(polls.every((d) => d.enqueued === false && d.dropped === "quarantined")).toBe(true);
+    vi.mocked(enqueue).mockImplementation(() => new Promise<string>(() => {}));
+  });
 });
 
 describe("enqueueDetached", () => {
   it("returns without waiting for a job that never starts", async () => {
     const { enqueueDetached } = await import("../src/daemon/enqueue-detached.js");
-    await expect(enqueueDetached({ projectId: "p" }, () => {})).resolves.toBeUndefined();
+    await expect(enqueueDetached({ projectId: "p" }, () => {})).resolves.toBeNull();
+  });
+
+  it("reports a request the queue dropped", async () => {
+    const { enqueue } = await import("../src/daemon/queue.js");
+    vi.mocked(enqueue).mockImplementationOnce((req) => { req.onDropped?.("quarantined", "gave-up"); return Promise.resolve("gave-up"); });
+    const { enqueueDetached } = await import("../src/daemon/enqueue-detached.js");
+    await expect(enqueueDetached({ projectId: "p" }, () => {})).resolves.toBe("quarantined");
   });
 
   it("throws a rejection that is already known, such as a full queue", async () => {

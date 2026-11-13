@@ -868,7 +868,7 @@ scrybe daemon ensure-running --verbose
 
 ### `daemon refresh`
 
-Trigger an immediate incremental reindex for a project by posting to the daemon's `/kick` endpoint. Used by git hooks.
+Trigger an immediate incremental reindex for a project by posting to the daemon's `/kick` endpoint. The request counts as started by you, so the daemon runs it even for work it stopped re-queueing after repeated restarts. Git hooks call the hidden `daemon kick` instead, which sends a background request.
 
 | Flag | Required | Description |
 |------|----------|-------------|

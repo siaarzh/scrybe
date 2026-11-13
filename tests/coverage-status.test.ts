@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeFileSync } from "fs";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { cloneFixture, type FixtureHandle } from "./helpers/fixtures.js";
-import { getCurrentBranch } from "./helpers/git.js";
+import { commitFile, getCurrentBranch } from "./helpers/git.js";
 import { createTempProject, type TempProject } from "./helpers/project.js";
 import { runIndex } from "./helpers/index-wait.js";
 import type { StatusOutput } from "../src/tools/status-mcp.js";
@@ -33,6 +33,27 @@ describe("status coverage", () => {
     });
     expect(cli.status, cli.stderr).toBe(0);
     expect(JSON.parse(cli.stdout).coverage_tree).toMatchObject({ folders: [{ path: "src", indexed: 3, total: 4 }], missing: ["src/missing.ts"] });
+  });
+
+  it("reuses git answers for a source for five seconds", async () => {
+    fixture = await cloneFixture("sample-multi-branch-repo");
+    const { addProject } = await import("../src/registry.js");
+    addProject({ id: "cached", description: "", sources: [{ source_id: "code", source_config: { type: "code", root_path: fixture.path, languages: ["ts"] } }] });
+    const { getSearchCoverage } = await import("../src/coverage.js");
+    const { gitExec } = await import("../src/util/git-exec.js");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const before = gitExec(["rev-parse", "HEAD"], { cwd: fixture.path });
+      expect(getSearchCoverage("cached", { kind: "code" })[0]!.head_sha).toBe(before);
+      commitFile(fixture, "src/later.ts", "export const later = 1;\n", "later");
+      const after = gitExec(["rev-parse", "HEAD"], { cwd: fixture.path });
+      expect(after).not.toBe(before);
+      expect(getSearchCoverage("cached", { kind: "code" })[0]!.head_sha).toBe(before);
+      vi.setSystemTime(Date.now() + 5_001);
+      expect(getSearchCoverage("cached", { kind: "code" })[0]!.head_sha).toBe(after);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("explains that ticket sources have no tree view", async () => {

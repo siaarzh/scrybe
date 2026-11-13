@@ -3,7 +3,7 @@ import { mkdir } from "fs/promises";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { closeDB } from "../branch-state.js";
-import { cancelAllJobs, setJobParkHandler } from "../jobs.js";
+import { cancelAllJobs, interruptPausedJobs, setJobParkHandler } from "../jobs.js";
 import { shutdownEmbedWorker } from "../embed-worker-client.js";
 import { checkAndMigrate } from "../schema-version.js";
 import { VERSION, config, warnOldEnvVars, markDaemonProcess } from "../config.js";
@@ -11,7 +11,7 @@ import { writePidfile, removePidfile } from "./pidfile.js";
 import { acquireDataDirOwnership, releaseDataDirOwnership, acquireSpawnLock, releaseSpawnLock } from "./data-dir-lock.js";
 import type { AcquireResult } from "./data-dir-lock.js";
 import { startHttpServer, stopHttpServer, pushEvent, setDaemonState, setDraining, setClosing } from "./http-server.js";
-import { initQueue, submitToQueue, stopQueue, onQueueJobEvent, getActiveReindexCount, deferActiveJobForMemory } from "./queue.js";
+import { initQueue, submitToQueue, stopQueue, onQueueJobEvent, getActiveReindexCount, getDrainBlockingCounts, deferActiveJobForMemory } from "./queue.js";
 import { initWatcher, watchProject, stopWatcher } from "./watcher.js";
 import { initGitWatcher, watchGitProject, stopGitWatcher } from "./git-watcher.js";
 import { initFetchPoller, startFetchPoller, stopFetchPoller } from "./fetch-poller.js";
@@ -24,7 +24,7 @@ import { startBuildIntegrityCheck, getOwnModulePath } from "./build-integrity.js
 import { spawnDaemonDetached, describeDaemonMemoryCap } from "./spawn-detached.js";
 import { readCgroupMemoryStats } from "./cgroup-stats.js";
 import { listProjects, onProjectRemoved } from "../registry.js";
-import { reconcileOrphanedJobs, type ReconcileResult, type RequeueSpec } from "../jobs-store.js";
+import { reconcileOrphanedJobs, pruneOldJobs, type ReconcileResult, type RequeueSpec } from "../jobs-store.js";
 import { LifecycleManager } from "./lifecycle.js";
 import { rotateIfNeeded } from "./log-rotate.js";
 import { initAutoGc, evaluateRatioTrigger } from "./auto-gc.js";
@@ -38,6 +38,7 @@ let _respawnOwed = false;
 let _lifecycle: LifecycleManager | null = null;
 let _logWrite: ((line: string) => void) | null = null;
 let _stopBuildIntegrityCheck: (() => void) | null = null;
+let _stopJobPrune: (() => void) | null = null;
 
 function daemonLog(msg: string): void {
   const line = `${new Date().toISOString()} ${msg}\n`;
@@ -91,6 +92,19 @@ export function reconcileJobsAtStartup(
   } catch (e) {
     daemonLog(`[scrybe daemon] jobs were reconciled but the event could not be emitted: ${e}`);
   }
+}
+
+const JOB_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Prune finished job rows now and then once a day; returns a stop function. */
+export function scheduleJobPrune(prune: () => void = pruneOldJobs, intervalMs = JOB_PRUNE_INTERVAL_MS): () => void {
+  const run = (): void => {
+    try { prune(); } catch (e) { daemonLog(`[scrybe daemon] pruning old jobs failed: ${e}`); }
+  };
+  run();
+  const timer = setInterval(run, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /**
@@ -192,6 +206,7 @@ async function shutdown(signal: string, opts?: {
   stopRssGuard();
   stopMemSampler();
   _stopBuildIntegrityCheck?.();
+  _stopJobPrune?.();
   daemonLog(`[scrybe daemon] ${signal} — shutting down`);
   // Review F7: do NOT close the HTTP listener yet. The pidfile and data-dir
   // ownership both survive until the very end of this function, so closing the
@@ -208,12 +223,12 @@ async function shutdown(signal: string, opts?: {
   const drainCapMs = opts?.drainCapMs ?? config.daemonShutdownMaxWaitMs;
 
   try {
-    const { getQueueStats } = await import("./queue.js");
     const logPath = process.env["SCRYBE_DAEMON_LOG_PATH"] ?? join(config.dataDir, "daemon-log.jsonl");
 
+    // Paused jobs are not waited for: the next start re-queues them.
     const drained = await runShutdownDrain({
-      getActiveReindexCount,
-      getQueueStats,
+      getActiveReindexCount: () => getDrainBlockingCounts().reindex,
+      getQueueStats: () => ({ active: getDrainBlockingCounts().active }),
       maxWaitMs: drainCapMs,
       onForceExit: (activeJobs) => {
         daemonLog(`[scrybe daemon] shutdown cap hit — ${activeJobs} job(s) still active, force-stopping`);
@@ -239,6 +254,7 @@ async function shutdown(signal: string, opts?: {
   // splitting the flag in two.
   setClosing(true);
   stopQueue();
+  interruptPausedJobs();
   cancelAllJobs();
   try { await shutdownEmbedWorker(drainCapMs); } catch { /* non-fatal */ }
   closeDB();
@@ -266,7 +282,7 @@ async function shutdown(signal: string, opts?: {
   process.exit(0);
 }
 
-async function kickHandler(req: KickRequest): Promise<KickResponse> {
+export async function kickHandler(req: KickRequest): Promise<KickResponse> {
   const projects = req.projectId
     ? [{ id: req.projectId }]
     : listProjects();
@@ -280,6 +296,7 @@ async function kickHandler(req: KickRequest): Promise<KickResponse> {
       mode: req.mode,
       priority: req.priority === "on_demand" ? "on_demand" : "background",
       ...(req.brake === false && { brake: false }),
+      ...(req.manual === true && { manual: true }),
     });
     return {
       jobId: result.jobId,
@@ -289,6 +306,7 @@ async function kickHandler(req: KickRequest): Promise<KickResponse> {
       status: result.status,
       queuePosition: result.queuePosition,
       duplicateOfPending: result.duplicateOfPending,
+      ...(result.quarantined && { quarantined: true }),
     };
   });
 
@@ -478,6 +496,8 @@ export async function runDaemon(): Promise<void> {
     pushEvent(ev);
     diagEmit({ level: ev.level, event: ev.event, detail: ev.detail });
   });
+  // After the reconcile, so the rows it marks are written before any pruning.
+  _stopJobPrune = scheduleJobPrune();
 
   // Wire auto-gc triggers (must happen after initQueue)
   const autoGcTracker = initAutoGc({ pushEvent });

@@ -428,6 +428,7 @@ export const initTool: Tool<InitInput, InitOutput> = {
                 projectId: project.id,
                 sourceId: source.source_id,
                 mode: "incremental",
+                manual: true,
               });
               const job = resp.jobs[0];
               if (job) {

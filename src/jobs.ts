@@ -634,6 +634,22 @@ export function submitGcJob(
 }
 
 /** Abort all currently running jobs. Used by SIGTERM/SIGINT handlers. */
+/**
+ * Stop every paused job without closing its row, which stays `paused` so the next daemon start
+ * closes it as interrupted and re-queues it. Call on daemon shutdown, before cancelAllJobs.
+ */
+export function interruptPausedJobs(): number {
+  let n = 0;
+  for (const job of _jobs.values()) {
+    if (job.status !== "paused") continue;
+    job.status = "interrupted";
+    job.controller.abort();
+    for (const tc of job.taskControllers.values()) tc.abort();
+    n++;
+  }
+  return n;
+}
+
 export function cancelAllJobs(): void {
   for (const job of _jobs.values()) {
     if (isLive(job)) {
