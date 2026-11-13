@@ -7,6 +7,7 @@ import { existsSync } from "fs";
 import { join } from "path";
 import type { FeatureExtractionPipeline } from "@xenova/transformers";
 import { getTransformers, resolveModelCacheDir } from "./util/transformers-loader.js";
+import { resolveIndexThreads, withThreadCap } from "./util/ort-thread-cap.js";
 
 export interface LocalEmbedderOptions {
   modelId: string;
@@ -35,6 +36,7 @@ export interface LocalEmbedderOptions {
  */
 interface LoadedModel {
   extractor: FeatureExtractionPipeline;
+  threads: number | undefined;
   maxSeqTokens: number;
   /**
    * Whether the tokenizer's own declared limit is one we trust it to truncate
@@ -211,6 +213,7 @@ export interface ModelDownloadProgress {
 async function getPipeline(
   modelId: string,
   onDownloadProgress?: (progress: ModelDownloadProgress) => void,
+  requestedThreads?: number,
 ): Promise<LoadedModel> {
   const cached = _pipelines.get(modelId);
   if (cached) return cached;
@@ -254,8 +257,17 @@ async function getPipeline(
   if (progress_callback) pipelineOpts["progress_callback"] = progress_callback;
 
   let p: FeatureExtractionPipeline;
+  let applied = false;
+  const threads = requestedThreads ?? resolveIndexThreads(0);
   try {
-    p = await pipeline("feature-extraction", modelId, pipelineOpts as Parameters<typeof pipeline>[2]);
+    const load = () => pipeline("feature-extraction", modelId, pipelineOpts as Parameters<typeof pipeline>[2]);
+    if (threads > 0) {
+      const result = await withThreadCap(modelId, threads, load);
+      p = result.value;
+      applied = result.applied;
+    } else {
+      p = await load();
+    }
   } catch (err: unknown) {
     // Tag the error so callers (e.g. jobs.ts) can apply the user-friendly classifier.
     (err as any).error_type = "local_model_load";
@@ -279,7 +291,7 @@ async function getPipeline(
   // clamp -- in both cases transformers.js pads to something other than
   // `maxSeqTokens`, so the backstop must not assume otherwise.
   const tokenizerTruncates = declaredIsUsable && declared <= MAX_TRUSTED_SEQ_TOKENS;
-  const loaded: LoadedModel = { extractor: p, maxSeqTokens, tokenizerTruncates };
+  const loaded: LoadedModel = { extractor: p, maxSeqTokens, tokenizerTruncates, threads: applied ? threads : undefined };
   _pipelines.set(modelId, loaded);
   return loaded;
 }
@@ -382,4 +394,14 @@ export async function warmupLocalEmbedder(opts: LocalEmbedderOptions): Promise<v
 /** Exposed for tests only — clears pipeline cache to force reload. */
 export function resetLocalEmbedderCache(): void {
   _pipelines.clear();
+}
+
+export async function reloadLocalModel(modelId: string, threads: number): Promise<void> {
+  if (!Number.isSafeInteger(threads) || threads < 1) throw new RangeError("threads must be a positive integer");
+  _pipelines.delete(modelId);
+  await getPipeline(modelId, undefined, threads);
+}
+
+export function getLocalModelThreads(modelId: string): number | undefined {
+  return _pipelines.get(modelId)?.threads;
 }

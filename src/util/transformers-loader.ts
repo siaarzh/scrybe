@@ -16,6 +16,7 @@
 
 import { join } from "path";
 import { config } from "../config.js";
+import { installOrtThreadCap } from "./ort-thread-cap.js";
 
 /**
  * Resolve the model cache root. Honors SCRYBE_MODEL_CACHE_DIR if set and
@@ -33,6 +34,7 @@ export function resolveModelCacheDir(): string {
  * module. Call in place of `await import("@xenova/transformers")`.
  */
 export async function getTransformers(): Promise<typeof import("@xenova/transformers")> {
+  installOrtThreadCap();
   const mod = await import("@xenova/transformers");
   mod.env.cacheDir = resolveModelCacheDir();
   return mod;
