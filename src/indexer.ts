@@ -31,6 +31,7 @@ import {
   resolveBranchForPath,
   setLastIndexedSha,
   setFullStartedAt,
+  setFullWipedAt,
   clearFullStartedAt,
   getChunkIdsOnOtherBranches,
   type BranchTag,
@@ -394,6 +395,8 @@ export async function indexSource(
       if (mode === "full") {
         // Tags and hashes go first, so a run that dies after the row delete re-embeds every file.
         session.wipeBranch();
+        // From here an incremental pass resumes this run: no hash survives to skip a file.
+        setFullWipedAt(projectId, sourceId, branch);
         if (isCode) {
           // Rows another branch still tags stay; only this branch's tags on them were dropped.
           const keep = getChunkIdsOnOtherBranches(projectId, sourceId, branch);

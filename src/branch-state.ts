@@ -153,6 +153,7 @@ const SCHEMA_SQL = `
       last_indexed_sha  TEXT NOT NULL,
       last_indexed_at   INTEGER,
       full_started_at   INTEGER,
+      full_wiped_at     INTEGER,
       PRIMARY KEY (project_id, source_id, branch)
     );
     CREATE INDEX IF NOT EXISTS idx_branch_state_lookup
@@ -181,6 +182,7 @@ const JOB_COLUMNS: Array<[string, string]> = [
 
 const BRANCH_STATE_COLUMNS: Array<[string, string]> = [
   ["full_started_at", "INTEGER"],
+  ["full_wiped_at", "INTEGER"],
 ];
 
 /** Add columns an older database lacks; a read-only check first so an up-to-date DB never takes the write lock. */
@@ -299,11 +301,18 @@ export function setFullStartedAt(
   at: number = Date.now()
 ): void {
   getDB().prepare(
-    `INSERT INTO branch_state (project_id, source_id, branch, last_indexed_sha, last_indexed_at, full_started_at)
-     VALUES (?, ?, ?, '', NULL, ?)
+    `INSERT INTO branch_state (project_id, source_id, branch, last_indexed_sha, last_indexed_at, full_started_at, full_wiped_at)
+     VALUES (?, ?, ?, '', NULL, ?, NULL)
      ON CONFLICT(project_id, source_id, branch)
-     DO UPDATE SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=excluded.full_started_at`
+     DO UPDATE SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=excluded.full_started_at, full_wiped_at=NULL`
   ).run(projectId, sourceId, branch, at);
+}
+
+/** Record that the running full run has cleared this branch's tags and file hashes. */
+export function setFullWipedAt(projectId: string, sourceId: string, branch: string, at: number = Date.now()): void {
+  getDB().prepare(
+    "UPDATE branch_state SET full_wiped_at=? WHERE project_id=? AND source_id=? AND branch=? AND full_started_at IS NOT NULL"
+  ).run(at, projectId, sourceId, branch);
 }
 
 /** Clear the full-run marker after a run of this branch finished successfully. */
@@ -314,8 +323,22 @@ export function clearFullStartedAt(projectId: string, sourceId: string, branch: 
     "DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=? AND last_indexed_sha=''"
   ).run(projectId, sourceId, branch);
   db.prepare(
-    "UPDATE branch_state SET full_started_at=NULL WHERE project_id=? AND source_id=? AND branch=?"
+    "UPDATE branch_state SET full_started_at=NULL, full_wiped_at=NULL WHERE project_id=? AND source_id=? AND branch=?"
   ).run(projectId, sourceId, branch);
+}
+
+export interface BranchBuildState {
+  full_started_at: number | null;
+  full_wiped_at: number | null;
+  last_indexed_at: number | null;
+}
+
+/** The full-run marker, wipe flag and last success time of a branch, or null when it has no row. */
+export function getBranchBuildState(projectId: string, sourceId: string, branch: string): BranchBuildState | null {
+  const row = getDB().prepare(
+    "SELECT full_started_at, full_wiped_at, last_indexed_at FROM branch_state WHERE project_id=? AND source_id=? AND branch=?"
+  ).get(projectId, sourceId, branch) as BranchBuildState | undefined;
+  return row ?? null;
 }
 
 /** When a full run of this branch started and has not yet finished successfully, or null. */

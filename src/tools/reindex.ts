@@ -328,11 +328,8 @@ export const indexEphemeralTool: Tool<
     if (finalState.status === "failed" || finalState.status === "cancelled") {
       throw new Error(finalState.error ?? `index_ephemeral failed for label '${ephemeralLabel}'`);
     }
-    if (finalState.status === "paused" || finalState.status === "deferred_memory" || finalState.status === "interrupted") {
-      return unfinishedEphemeral(ephemeralLabel, jobResult, start, { ...finalState, error_message: finalState.error });
-    }
     if (finalState.status !== "done") {
-      throw new Error(`index_ephemeral timed out waiting for label '${ephemeralLabel}' (last status: ${finalState.status})`);
+      return unfinishedEphemeral(ephemeralLabel, jobResult, start, { ...finalState, error_message: finalState.error });
     }
 
     const task = finalState.tasks.find((t) => t.source_id === resolvedSourceId) ?? finalState.tasks[0];
@@ -363,7 +360,7 @@ async function pollGcJob(
   let row = await client.jobStatus(jobId) as { status: string; result?: string | null } | null;
   while (Date.now() < deadline) {
     row = await client.jobStatus(jobId) as typeof row;
-    if (row && (row.status === "done" || row.status === "failed" || row.status === "cancelled")) break;
+    if (row && (row.status === "done" || row.status === "failed" || row.status === "cancelled" || row.status === "interrupted")) break;
     await new Promise((r) => setTimeout(r, 150));
   }
   return row;

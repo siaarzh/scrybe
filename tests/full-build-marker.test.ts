@@ -65,9 +65,12 @@ describe("full-build marker", () => {
     expect(getLastIndexedSha(P, S, branch)).toBeNull();
     // Nothing was wiped yet, but the marker is already down.
     expect(getChunkIdsForBranch(P, S, branch)).toEqual(tagsBefore);
+    const { getBranchBuildState } = await import("../src/branch-state.js");
+    expect(getBranchBuildState(P, S, branch)!.full_wiped_at).toBeNull();
 
     await runIndex(P, S, "full");
     expect(getFullStartedAt(P, S, branch)).toBeNull();
+    expect(getBranchBuildState(P, S, branch)!.full_wiped_at).toBeNull();
     expect(getLastIndexedSha(P, S, branch)).toMatch(/^[0-9a-f]{40}$/);
   });
 
@@ -102,6 +105,9 @@ describe("full-build marker", () => {
     expect(listBranches(P, S)).toContain(B);
     expect(getLastIndexedSha(P, S, B)).toBeNull();
     expect(getFullStartedAt(P, S, B)).not.toBeNull();
+    // It died after the wipe, so the start-up reconcile resumes it with an incremental pass.
+    const { getBranchBuildState } = await import("../src/branch-state.js");
+    expect(getBranchBuildState(P, S, B)!.full_wiped_at).not.toBeNull();
 
     const { listBranchesTool } = await import("../src/tools/branch.js");
     type Listed = Array<{ full_build_incomplete?: string[] }>;

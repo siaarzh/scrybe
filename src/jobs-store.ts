@@ -4,9 +4,9 @@
  * Provides cross-process visibility: both daemon and MCP see the same rows.
  * In-memory AbortControllers and per-source task detail stay in jobs.ts.
  */
-import { getDB } from "./branch-state.js";
+import { getDB, getBranchBuildState, resolveBranchForPath } from "./branch-state.js";
 import { listProjectsIfReadable } from "./registry.js";
-import type { IndexMode, JobState } from "./types.js";
+import type { IndexMode, JobState, Source } from "./types.js";
 
 export type JobOrigin = "daemon" | "mcp" | "cli";
 export type PersistentJobStatus =
@@ -194,11 +194,15 @@ export interface RequeueSpec {
   branch?: string;
   contentRef?: string;
   /**
-   * The dead job's own mode, except a full run that had started embedding comes back incremental:
-   * it had already cleared the branch's file hashes and saved them per file, so an incremental pass resumes it.
+   * The dead job's own mode, except per source of a full job: a source whose branch the run had already
+   * wiped comes back incremental (its hashes are saved per file, so that pass resumes it), and a source
+   * that finished in the dead run is not re-queued.
    */
   mode: IndexMode;
-  /** Stored on the new job's row so the next start can stop re-queueing work that keeps dying. */
+  /**
+   * Stored on the new job's row so the next start can stop re-queueing work that keeps dying.
+   * A restart interruption adds one; a memory park carries the count unchanged.
+   */
   requeueAttempt: number;
 }
 
@@ -206,7 +210,10 @@ export interface ReconcileResult {
   interrupted: number;
   cancelled: number;
   sampleJobIds: string[];
-  /** One entry per distinct project/source/branch among the closed daemon jobs whose project and source are still registered. */
+  /**
+   * One entry per distinct project/source/branch/content ref among the closed daemon jobs whose project and source
+   * are still registered; a whole-project full job comes back as one entry per source that still needs work.
+   */
   requeue?: RequeueSpec[];
   /** Closed jobs not re-queued because their work was already re-queued the maximum number of times. */
   requeueSkipped?: number;
@@ -217,6 +224,48 @@ const DEFERRED_REQUEUE_MESSAGE = "deferred for memory; re-queued after daemon re
 const REQUEUE_LIMIT_MESSAGE = "interrupted by daemon restart; not re-queued after repeated interruptions";
 /** Automatic re-runs allowed for one piece of work before the start-up reconcile gives up on it. */
 export const MAX_REQUEUE_ATTEMPTS = 2;
+/** How long background requests for work the reconcile gave up on are dropped, unless a run of it finishes. */
+export const REQUEUE_QUARANTINE_MS = 6 * 60 * 60 * 1000;
+
+function workKey(projectId: string, sourceId?: string | null, branch?: string | null, contentRef?: string | null): string {
+  return JSON.stringify([projectId, sourceId ?? null, branch ?? null, contentRef ?? null]);
+}
+
+/** Highest re-queue count among rows a restart interrupted; -1 when every row was parked for memory. */
+function countedAttempt(rows: JobRow[]): number {
+  return Math.max(-1, ...rows.filter((r) => r.status !== "deferred_memory").map((r) => r.requeue_attempt ?? 0));
+}
+
+/** How a source of a dead full job runs again, or null when it already finished in that job. */
+function fullResumeMode(projectId: string, source: Source, rowBranch: string | null, startedAt: number | null): IndexMode | null {
+  const cfg = source.source_config;
+  const root = cfg.type === "code" ? String(cfg["root_path"] ?? "") : "";
+  const branch = cfg.type !== "code" ? "*" : rowBranch ?? (root ? resolveBranchForPath(root) : "*");
+  const state = getBranchBuildState(projectId, source.source_id, branch);
+  if (state?.full_started_at != null) return state.full_wiped_at != null ? "incremental" : "full";
+  if (startedAt != null && state?.last_indexed_at != null && state.last_indexed_at >= startedAt) return null;
+  return "full";
+}
+
+/**
+ * The job that gave up on this work less than `REQUEUE_QUARANTINE_MS` ago, or null.
+ * A later `done` run of the same work lifts it.
+ */
+export function findRequeueQuarantine(
+  work: { projectId: string; sourceId?: string; branch?: string; contentRef?: string },
+  now = Date.now(),
+): string | null {
+  const row = getDB().prepare(`
+    SELECT job_id, status, finished_at FROM jobs
+    WHERE project_id=? AND source_id IS ? AND branch IS ? AND content_ref IS ? AND type='reindex'
+      AND (status='done' OR (status='interrupted' AND error_message=?))
+    ORDER BY finished_at DESC LIMIT 1
+  `).get(
+    work.projectId, work.sourceId ?? null, work.branch ?? null, work.contentRef ?? null, REQUEUE_LIMIT_MESSAGE,
+  ) as { job_id: string; status: string; finished_at: number | null } | undefined;
+  if (!row || row.status === "done" || row.finished_at == null) return null;
+  return now - row.finished_at < REQUEUE_QUARANTINE_MS ? row.job_id : null;
+}
 
 /**
  * Close jobs queued before `beforeEpochMs`: `interrupted`, or `cancelled` if the project is gone.
@@ -245,6 +294,7 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
   let deferredClosed: { changes: number };
   let cancelled: { changes: number };
   let skipped = 0;
+  const groups: JobRow[][] = [];
   db.exec("BEGIN IMMEDIATE");
   try {
     sample = db.prepare(`SELECT job_id FROM jobs WHERE (${pending}) OR (${deferred}) ORDER BY queued_at LIMIT 5`)
@@ -270,37 +320,63 @@ export function reconcileOrphanedJobs(beforeEpochMs: number): ReconcileResult {
       WHERE ((${pending}) OR (${deferred})) AND ${removed}
     `).run(now, beforeEpochMs, beforeEpochMs, ...idParams) as unknown as { changes: number };
     toRequeue = toRequeue.filter((row) => !row.source_id || sourcesByProject.get(row.project_id)?.has(row.source_id));
-    const exhausted = toRequeue.filter((row) => (row.requeue_attempt ?? 0) >= MAX_REQUEUE_ATTEMPTS);
+    const byWork = new Map<string, JobRow[]>();
+    for (const row of toRequeue) {
+      const key = workKey(row.project_id, row.source_id, row.branch, row.content_ref);
+      byWork.set(key, [...(byWork.get(key) ?? []), row]);
+    }
+    // The cap is per piece of work: one exhausted row stops every sibling, whatever its own count.
     const markExhausted = db.prepare("UPDATE jobs SET error_message=? WHERE job_id=?");
-    for (const row of exhausted) markExhausted.run(REQUEUE_LIMIT_MESSAGE, row.job_id);
-    skipped = exhausted.length;
+    for (const rows of byWork.values()) {
+      if (countedAttempt(rows) < MAX_REQUEUE_ATTEMPTS) {
+        groups.push(rows);
+        continue;
+      }
+      for (const row of rows) markExhausted.run(REQUEUE_LIMIT_MESSAGE, row.job_id);
+      skipped += rows.length;
+    }
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
 
+  const projectsById = new Map((projects ?? []).map((p) => [p.id, p]));
   const byKey = new Map<string, RequeueSpec>();
-  for (const row of toRequeue) {
-    const attempt = row.requeue_attempt ?? 0;
-    if (attempt >= MAX_REQUEUE_ATTEMPTS) continue;
-    const mode: IndexMode = row.mode === "full" && row.files_total == null ? "full" : "incremental";
-    const key = JSON.stringify([row.project_id, row.source_id, row.branch]);
+  const addSpec = (spec: RequeueSpec): void => {
+    const key = workKey(spec.projectId, spec.sourceId, spec.branch, spec.contentRef);
     const prev = byKey.get(key);
-    if (prev) {
-      // Several dead jobs for one branch become one run: full if any needs it, counted as the most-retried one.
-      if (mode === "full") prev.mode = "full";
-      prev.requeueAttempt = Math.max(prev.requeueAttempt, attempt + 1);
+    if (!prev) { byKey.set(key, spec); return; }
+    // Several dead jobs for one piece of work become one run: full if any needs it, counted as the most-retried one.
+    if (spec.mode === "full") prev.mode = "full";
+    prev.requeueAttempt = Math.max(prev.requeueAttempt, spec.requeueAttempt);
+  };
+  for (const rows of groups) {
+    const first = rows[0]!;
+    const counted = countedAttempt(rows);
+    // A memory park is the designed way to finish a large build across restarts, so it carries its count unchanged.
+    const carried = Math.max(0, ...rows.filter((r) => r.status === "deferred_memory").map((r) => r.requeue_attempt ?? 0));
+    const requeueAttempt = Math.max(counted + 1, carried);
+    const base = {
+      projectId: first.project_id,
+      ...(first.branch && { branch: first.branch }),
+      ...(first.content_ref && { contentRef: first.content_ref }),
+      requeueAttempt,
+    };
+    const fullRows = rows.filter((r) => r.mode === "full");
+    if (fullRows.length === 0) {
+      addSpec({ ...base, ...(first.source_id && { sourceId: first.source_id }), mode: "incremental" });
       continue;
     }
-    byKey.set(key, {
-      projectId: row.project_id,
-      ...(row.source_id && { sourceId: row.source_id }),
-      ...(row.branch && { branch: row.branch }),
-      ...(row.content_ref && { contentRef: row.content_ref }),
-      mode,
-      requeueAttempt: attempt + 1,
-    });
+    const project = projectsById.get(first.project_id);
+    const sources = (project?.sources ?? []).filter((s) => !first.source_id || s.source_id === first.source_id);
+    // A source counts as finished in the dead run only if it succeeded after the latest full request started.
+    const startedAt = fullRows.some((r) => r.started_at == null) ? null : Math.max(...fullRows.map((r) => r.started_at!));
+    const hasIncremental = rows.length > fullRows.length;
+    for (const source of sources) {
+      const mode = fullResumeMode(first.project_id, source, first.branch, startedAt) ?? (hasIncremental ? "incremental" : null);
+      if (mode) addSpec({ ...base, sourceId: source.source_id, mode });
+    }
   }
 
   return {

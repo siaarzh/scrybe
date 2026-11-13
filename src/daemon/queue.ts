@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { config } from "../config.js";
 import { submitJob, submitSourceJob, getJobStatus, deferJobForMemory } from "../jobs.js";
 import type { JobPriority } from "../host-brake.js";
-import { insertJob, updateJobStatus, cancelPendingGcJobs } from "../jobs-store.js";
+import { insertJob, updateJobStatus, cancelPendingGcJobs, findRequeueQuarantine } from "../jobs-store.js";
 import { getProject, getSource, resolveEmbeddingConfig } from "../registry.js";
 import { diagEmit } from "./events.js";
 import { sampleNow, createSpanRssTracker } from "./mem-sampler.js";
@@ -155,6 +155,8 @@ export interface SubmitResult {
   queuePosition?: number;
   duplicateOfPending: boolean;
   backpressured?: boolean; // true if rejected due to queue depth cap
+  /** True when a background request was dropped because restarts kept interrupting this work; jobId is the job that gave up. */
+  quarantined?: boolean;
 }
 
 /**
@@ -173,6 +175,8 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
       duplicateOfPending: true,
     };
   }
+  const quarantinedBy = findQuarantine(req);
+  if (quarantinedBy) return { jobId: quarantinedBy, status: "rejected", duplicateOfPending: false, quarantined: true };
 
   // Check queue depth cap before accepting
   if (MAX_QUEUE_DEPTH > 0 && _pending.length >= MAX_QUEUE_DEPTH) {
@@ -239,6 +243,8 @@ export function submitToQueue(req: QueueRequest): SubmitResult {
 export function enqueue(req: QueueRequest): Promise<string> {
   const covering = findCoveringJob(req);
   if (covering) return Promise.resolve(covering.jobId);
+  const quarantinedBy = findQuarantine(req);
+  if (quarantinedBy) return Promise.resolve(quarantinedBy);
 
   // Check queue depth cap before accepting
   if (MAX_QUEUE_DEPTH > 0 && _pending.length >= MAX_QUEUE_DEPTH) {
@@ -309,6 +315,34 @@ function findCoveringJob(req: QueueRequest): { jobId: string; status: "queued" }
     }
   }
   return null;
+}
+
+/**
+ * For a background reindex request whose work the start-up reconcile recently gave up on, the job id that gave up.
+ * On-demand requests and the reconcile's own re-queues are never dropped.
+ */
+function findQuarantine(req: QueueRequest): string | null {
+  if ((req.type ?? "reindex") !== "reindex" || req.priority === "on_demand" || req.requeueAttempt !== undefined) return null;
+  let jobId: string | null;
+  try {
+    jobId = findRequeueQuarantine(req);
+  } catch {
+    return null;
+  }
+  if (!jobId) return null;
+  emit({
+    ts: new Date().toISOString(),
+    level: "warn",
+    event: "watcher.event",
+    projectId: req.projectId,
+    sourceId: req.sourceId,
+    branch: req.branch,
+    detail: {
+      phase: "queue", dropped: true, contentRef: req.contentRef ?? null, quarantinedBy: jobId,
+      reason: "daemon restarts kept interrupting this work; background runs resume after a successful run or in 6 hours",
+    },
+  });
+  return jobId;
 }
 
 /**

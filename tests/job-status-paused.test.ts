@@ -55,20 +55,81 @@ describe("paused job status", () => {
   });
 
   it("re-enqueues a deferred_memory job once and only once", async () => {
-    const { insertJob, markJobDeferredMemory, getJobRow, reconcileOrphanedJobs, updateJobStatus } = await import("../src/jobs-store.js");
+    const { insertJob, markJobDeferredMemory, getJobRow, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const { setFullStartedAt, setFullWipedAt } = await import("../src/branch-state.js");
     insertJob(row("d1", { mode: "full" }));
-    updateJobStatus("d1", { files_total: 10, files_done: 4 });
+    setFullStartedAt("live", "code", "main");
+    setFullWipedAt("live", "code", "main");
     expect(markJobDeferredMemory("d1")).toBe(true);
     expect(getJobRow("d1")).toMatchObject({ status: "deferred_memory", finished_at: null });
 
     const first = reconcileOrphanedJobs(CUTOFF);
     expect(first.interrupted).toBe(1);
-    // A full run that started embedding saves hashes per file, so resuming is an incremental pass.
-    expect(first.requeue).toEqual([{ projectId: "live", sourceId: "code", branch: "main", mode: "incremental", requeueAttempt: 1 }]);
+    // A full run that wiped the branch saves hashes per file, so resuming is an incremental pass; a park adds no attempt.
+    expect(first.requeue).toEqual([{ projectId: "live", sourceId: "code", branch: "main", mode: "incremental", requeueAttempt: 0 }]);
     expect(getJobRow("d1")!.status).toBe("interrupted");
     expect(getJobRow("d1")!.error_message).toContain("re-queued");
 
     expect(reconcileOrphanedJobs(CUTOFF)).toMatchObject({ interrupted: 0, requeue: [] });
+  });
+
+  it("keeps re-queueing a build parked for memory three times in a row, with its attempt unchanged", async () => {
+    const { insertJob, markJobDeferredMemory, getJobRow, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    for (const id of ["park1", "park2", "park3"]) {
+      insertJob(row(id, { branch: "big", requeue_attempt: 2 }));
+      markJobDeferredMemory(id);
+      const res = reconcileOrphanedJobs(CUTOFF);
+      expect(res.requeue).toEqual([expect.objectContaining({ branch: "big", requeueAttempt: 2 })]);
+      expect(res.requeueSkipped).toBe(0);
+      expect(getJobRow(id)!.error_message).toBe("deferred for memory; re-queued after daemon restart");
+    }
+    // A real interruption still counts.
+    insertJob(row("crash", { branch: "big", requeue_attempt: 2 }));
+    expect(reconcileOrphanedJobs(CUTOFF)).toMatchObject({ requeue: [], requeueSkipped: 1 });
+  });
+
+  it("re-queues nothing for work at the cap, even with a sibling row that has no count", async () => {
+    const { insertJob, getJobRow, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    insertJob(row("killer", { branch: "dev", content_ref: "origin/dev", requeue_attempt: 2 }));
+    // The fetch poller queues the branch again while the re-queued job is running.
+    insertJob(row("poller", { branch: "dev", content_ref: "origin/dev", status: "queued", started_at: null, queued_at: CUTOFF - 5 }));
+
+    const res = reconcileOrphanedJobs(CUTOFF);
+    expect(res.requeue).toEqual([]);
+    expect(res.requeueSkipped).toBe(2);
+    expect(getJobRow("killer")!.error_message).toContain("not re-queued after repeated interruptions");
+    expect(getJobRow("poller")!.error_message).toContain("not re-queued after repeated interruptions");
+  });
+
+  it("keeps dead jobs that read different git refs apart", async () => {
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    insertJob(row("a", { branch: "x", content_ref: "origin/x", queued_at: CUTOFF - 9 }));
+    insertJob(row("b", { branch: "x", content_ref: null, status: "queued", queued_at: CUTOFF - 8 }));
+    const res = reconcileOrphanedJobs(CUTOFF);
+    expect(res.requeue).toEqual([
+      { projectId: "live", sourceId: "code", branch: "x", contentRef: "origin/x", mode: "incremental", requeueAttempt: 1 },
+      { projectId: "live", sourceId: "code", branch: "x", mode: "incremental", requeueAttempt: 1 },
+    ]);
+  });
+
+  it("resumes a whole-project full job per source: finished skipped, wiped incremental, the rest full", async () => {
+    const dir = process.env["SCRYBE_DATA_DIR"]!;
+    const src = (id: string) => ({ source_id: id, source_config: { type: "code", root_path: "/nowhere", languages: [] } });
+    writeFileSync(join(dir, "projects.json"), JSON.stringify([{
+      id: "live", description: "", sources: ["done", "wiped", "started", "unreached", "stale"].map(src),
+    }]), "utf8");
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const { setFullStartedAt, setFullWipedAt, setLastIndexedSha } = await import("../src/branch-state.js");
+    insertJob(row("whole", { source_id: null, mode: "full", files_total: 3 } as Partial<JobRow>));
+    // Each source's run set and then cleared its marker; "done" finished after the job started.
+    setLastIndexedSha("live", "done", "main", "abc", CUTOFF - 5);
+    setFullStartedAt("live", "wiped", "main");
+    setFullWipedAt("live", "wiped", "main");
+    setFullStartedAt("live", "started", "main");
+    setLastIndexedSha("live", "stale", "main", "def", CUTOFF - 100);
+
+    const modes = Object.fromEntries((reconcileOrphanedJobs(CUTOFF).requeue ?? []).map((s) => [s.sourceId, s.mode]));
+    expect(modes).toEqual({ wiped: "incremental", started: "full", unreached: "full", stale: "full" });
   });
 
   it("merges rows for the same project, source and branch into one re-enqueue", async () => {
@@ -79,13 +140,16 @@ describe("paused job status", () => {
     expect(reconcileOrphanedJobs(CUTOFF).requeue).toHaveLength(2);
   });
 
-  it("re-queues each job in its own mode, resuming a full run that started embedding as incremental", async () => {
-    const { insertJob, reconcileOrphanedJobs, updateJobStatus } = await import("../src/jobs-store.js");
+  it("re-queues each job in its own mode, resuming a full run that wiped its branch as incremental", async () => {
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const { setFullStartedAt, setFullWipedAt } = await import("../src/branch-state.js");
     insertJob(row("f-queued", { mode: "full", status: "queued", branch: "a" }));
     insertJob(row("f-early", { mode: "full", branch: "b" }));
     insertJob(row("f-embedding", { mode: "full", branch: "c" }));
     insertJob(row("inc", { branch: "d" }));
-    updateJobStatus("f-embedding", { files_total: 5, files_done: 2 });
+    setFullStartedAt("live", "code", "b");
+    setFullStartedAt("live", "code", "c");
+    setFullWipedAt("live", "code", "c");
 
     const modes = Object.fromEntries((reconcileOrphanedJobs(CUTOFF).requeue ?? []).map((s) => [s.branch, s.mode]));
     expect(modes).toEqual({ a: "full", b: "full", c: "incremental", d: "incremental" });

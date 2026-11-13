@@ -101,7 +101,8 @@ export const MAX_RSS_HARD_BYTES = (() => {
 /**
  * Own-RSS level above which a running job parks itself: SCRYBE_BRAKE_PARK_RSS_MB, else the midpoint of the
  * soft and hard ceilings. 0 = never park, which is always the case when either ceiling is 0. An explicit level
- * below the soft ceiling is raised to it, so the daemon that parks a job is also over the level that restarts it.
+ * below the soft ceiling is raised to it, so the daemon that parks a job is also over the level that restarts it;
+ * one at or above the hard ceiling is lowered to just under it, so parking can happen before the hard restart.
  */
 export function resolveParkRssBytes(
   softBytes: number = MAX_RSS_SOFT_BYTES,
@@ -112,6 +113,17 @@ export function resolveParkRssBytes(
   const mb = parseInt(env["SCRYBE_BRAKE_PARK_RSS_MB"] ?? "", 10);
   if (Number.isFinite(mb) && mb > 0) {
     const explicit = mb * 1024 * 1024;
+    if (explicit >= hardBytes) {
+      const lowered = Math.max(softBytes, hardBytes - 1024 * 1024);
+      diagEmit({
+        event: "brake.park-level-lowered",
+        level: "warn",
+        configuredBytes: explicit,
+        parkBytes: lowered,
+        message: "SCRYBE_BRAKE_PARK_RSS_MB is at or above SCRYBE_DAEMON_MAX_RSS_HARD_MB; parking just under the hard ceiling instead",
+      });
+      return lowered;
+    }
     if (explicit >= softBytes) return explicit;
     diagEmit({
       event: "brake.park-level-raised",

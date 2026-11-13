@@ -152,6 +152,78 @@ describe("submitToQueue dedupe", () => {
   });
 });
 
+describe("work the start-up reconcile gave up on", () => {
+  const WORK = { projectId: "p", sourceId: "s", branch: "dev", contentRef: "origin/dev", mode: "incremental" as const };
+
+  /** Two automatic re-runs already died; the next start gives up and returns the job id that did. */
+  async function giveUp(): Promise<string> {
+    const { writeFileSync } = await import("fs");
+    const { join } = await import("path");
+    writeFileSync(join(process.env["SCRYBE_DATA_DIR"]!, "projects.json"), JSON.stringify([{
+      id: "p", description: "", sources: [{ source_id: "s", source_config: { type: "code", root_path: "/nowhere", languages: [] } }],
+    }]), "utf8");
+    const { insertJob, reconcileOrphanedJobs } = await import("../src/jobs-store.js");
+    const t = Date.now();
+    insertJob({
+      job_id: "killer", project_id: "p", source_id: "s", branch: "dev", content_ref: "origin/dev", mode: "incremental",
+      status: "running", phase: null, queued_at: t - 10, started_at: t - 10, finished_at: null, error_message: null,
+      origin: "daemon", type: "reindex", result: null, requeue_attempt: 2,
+    });
+    expect(reconcileOrphanedJobs(t).requeueSkipped).toBe(1);
+    return "killer";
+  }
+
+  it("drops a background request for it and logs one line naming the work", async () => {
+    const { initQueue, submitToQueue, enqueue, getPending, getQueueStats } = await import("../src/daemon/queue.js");
+    const { listJobRows } = await import("../src/jobs-store.js");
+    const pushEvent = vi.fn();
+    initQueue({ pushEvent });
+    const gaveUp = await giveUp();
+
+    expect(submitToQueue(WORK)).toMatchObject({ jobId: gaveUp, status: "rejected", quarantined: true });
+    expect(await enqueue(WORK)).toBe(gaveUp);
+    expect(getPending()).toHaveLength(0);
+    expect(getQueueStats().active).toBe(0);
+    expect(listJobRows()).toHaveLength(1);
+    const dropped = pushEvent.mock.calls.map((c) => c[0]).filter((e) => e.detail?.dropped);
+    expect(dropped).toHaveLength(2);
+    expect(dropped[0]).toMatchObject({ event: "watcher.event", projectId: "p", sourceId: "s", branch: "dev" });
+    expect(dropped[0].detail).toMatchObject({ contentRef: "origin/dev", quarantinedBy: gaveUp });
+  });
+
+  it("lets an on-demand request through", async () => {
+    const { initQueue, submitToQueue } = await import("../src/daemon/queue.js");
+    initQueue({ pushEvent: vi.fn() });
+    await giveUp();
+    const r = submitToQueue({ ...WORK, priority: "on_demand" });
+    expect(r.status).not.toBe("rejected");
+    expect(r.quarantined).toBeUndefined();
+  });
+
+  it("lifts after a done run of the same work, or after six hours", async () => {
+    const { initQueue, submitToQueue, stopQueue } = await import("../src/daemon/queue.js");
+    const { insertJob, findRequeueQuarantine } = await import("../src/jobs-store.js");
+    initQueue({ pushEvent: vi.fn() });
+    await giveUp();
+    expect(findRequeueQuarantine(WORK)).toBe("killer");
+    vi.setSystemTime(Date.now() + 6 * 60 * 60 * 1000 + 1);
+    expect(findRequeueQuarantine(WORK)).toBeNull();
+    expect(submitToQueue(WORK).status).not.toBe("rejected");
+    stopQueue();
+
+    vi.setSystemTime(Date.now() - 6 * 60 * 60 * 1000);
+    expect(findRequeueQuarantine(WORK)).toBe("killer");
+    const t = Date.now();
+    insertJob({
+      job_id: "ok", project_id: "p", source_id: "s", branch: "dev", content_ref: "origin/dev", mode: "incremental",
+      status: "done", phase: null, queued_at: t, started_at: t, finished_at: t + 1, error_message: null,
+      origin: "cli", type: "reindex", result: null,
+    });
+    expect(findRequeueQuarantine(WORK)).toBeNull();
+    expect(submitToQueue(WORK).status).not.toBe("rejected");
+  });
+});
+
 describe("deferActiveJobForMemory", () => {
   it("frees the active slot and leaves nothing pending", async () => {
     const { initQueue, enqueue, getQueueStats, deferActiveJobForMemory } = await import("../src/daemon/queue.js");

@@ -391,6 +391,13 @@ describe("resolveParkRssBytes", () => {
     expect(diagEmit).toHaveBeenCalledWith(expect.objectContaining({ event: "brake.park-level-raised" }));
   });
 
+  it("lowers an explicit level above the hard ceiling to just under it, with one log line", () => {
+    const level = resolveParkRssBytes(1536 * MB, 3072 * MB, { SCRYBE_BRAKE_PARK_RSS_MB: "4000" });
+    expect(level).toBe(3071 * MB);
+    expect(diagEmit).toHaveBeenCalledTimes(1);
+    expect(diagEmit).toHaveBeenCalledWith(expect.objectContaining({ event: "brake.park-level-lowered" }));
+  });
+
   it("keeps an explicit level at or above the soft ceiling, and defaults to the midpoint", () => {
     expect(resolveParkRssBytes(1536 * MB, 3072 * MB, { SCRYBE_BRAKE_PARK_RSS_MB: "2000" })).toBe(2000 * MB);
     expect(resolveParkRssBytes(1536 * MB, 3072 * MB, {})).toBe(2304 * MB);

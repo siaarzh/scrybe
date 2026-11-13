@@ -1053,7 +1053,7 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 |----------|---------|-------------|
 | `SCRYBE_INDEX_THREADS` | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; invalid values are ignored with a warning |
 | `SCRYBE_HOST_BRAKE` | `1` | Set `0` to turn off pausing and thread capping everywhere. `scrybe index --no-brake` does the same for one run |
-| `SCRYBE_BRAKE_PARK_RSS_MB` | midpoint of the two daemon RSS ceilings | Own memory (MB) above which a running job parks itself so the daemon can restart and pick it up. A value below `SCRYBE_DAEMON_MAX_RSS_MB` is raised to it. Parking is off when either `SCRYBE_DAEMON_MAX_RSS_MB` or `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is `0` |
+| `SCRYBE_BRAKE_PARK_RSS_MB` | midpoint of the two daemon RSS ceilings | Own memory (MB) above which a running job parks itself so the daemon can restart and pick it up. A value below `SCRYBE_DAEMON_MAX_RSS_MB` is raised to it; one at or above `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is lowered to just under it. Parking is off when either `SCRYBE_DAEMON_MAX_RSS_MB` or `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is `0` |
 | `SCRYBE_EMBED_WORKER` | `1` | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread |
 | `SCRYBE_EMBED_WORKER_IDLE_MS` | `600000` | How long (ms) the indexing worker thread stays idle before it is stopped and its copy of the model is released |
 
