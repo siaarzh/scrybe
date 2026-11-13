@@ -34,7 +34,7 @@ export function resolveModelCacheDir(): string {
  * module. Call in place of `await import("@xenova/transformers")`.
  */
 export async function getTransformers(): Promise<typeof import("@xenova/transformers")> {
-  installOrtThreadCap();
+  await installOrtThreadCap();
   const mod = await import("@xenova/transformers");
   mod.env.cacheDir = resolveModelCacheDir();
   return mod;

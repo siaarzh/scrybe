@@ -43,8 +43,8 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("ORT thr
       const calls = [];
       ort.InferenceSession.create = (...args) => { calls.push(args); return Promise.resolve({}); };
       const { installOrtThreadCap } = await import("./src/util/ort-thread-cap.ts");
-      installOrtThreadCap();
-      installOrtThreadCap();
+      await installOrtThreadCap();
+      await installOrtThreadCap();
       const input = new Uint8Array([1, 2]);
       const options = { executionProviders: ["cpu", "wasm"] };
       await ort.InferenceSession.create(input, options);
@@ -94,7 +94,7 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("ORT thr
 });
 
 async function measureNewSessionThreads(load: () => Promise<void>): Promise<number> {
-  installOrtThreadCap();
+  await installOrtThreadCap();
   const original = ort.InferenceSession.create;
   let created = -1;
   ort.InferenceSession.create = (async (...args: Parameters<typeof original>) => {

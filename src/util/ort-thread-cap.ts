@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import ort from "onnxruntime-node";
+import type { InferenceSession } from "onnxruntime-node";
 import { resolveModelCacheDir } from "./transformers-loader.js";
 
 interface ThreadCapContext {
@@ -11,7 +11,7 @@ interface ThreadCapContext {
 }
 
 const context = new AsyncLocalStorage<ThreadCapContext>();
-let installed = false;
+let installed: Promise<void> | undefined;
 let warnedUnmatched = false;
 let warnedInvalid = false;
 
@@ -33,9 +33,15 @@ export async function withThreadCap<T>(modelId: string, threads: number, fn: () 
   return { value, applied: state.applied };
 }
 
-export function installOrtThreadCap(): void {
-  if (installed) return;
-  installed = true;
+export function installOrtThreadCap(): Promise<void> {
+  installed ??= patchOrt();
+  return installed;
+}
+
+async function patchOrt(): Promise<void> {
+  // Loaded lazily so commands that never embed locally don't load the native addon.
+  const mod = await import("onnxruntime-node");
+  const ort = (mod as unknown as { default?: typeof mod }).default ?? mod;
   const original = ort.InferenceSession.create.bind(ort.InferenceSession);
   ort.InferenceSession.create = ((...args: Parameters<typeof ort.InferenceSession.create>) => {
     const state = context.getStore();
@@ -52,7 +58,7 @@ export function installOrtThreadCap(): void {
           continue;
         }
         if (!matches) continue;
-        const opts = args[1] as ort.InferenceSession.SessionOptions | undefined;
+        const opts = args[1] as InferenceSession.SessionOptions | undefined;
         // ORT ignores session options on buffer loads, so use the matching cached file path.
         const next = {
           ...opts,
