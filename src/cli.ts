@@ -425,7 +425,7 @@ export async function runCli(): Promise<void> {
     .option("--branch <name>", "Branch name to index (default: current HEAD for code sources)")
     .option("--content-ref <ref>", "Git ref to read content from (e.g. 'origin/dev'). When set, content is read from this ref while --branch remains the stored label. Defaults to --branch.")
     .option("--detach", "Submit to daemon and return immediately (prints job_id, no progress stream)", false)
-    .option("--no-brake", "Do not pause or slow this run when the machine is busy, low on memory or hot (SCRYBE_HOST_BRAKE=0 does this for every run)")
+    .option("--no-brake", "Do not pause this run or cap its threads when the machine is busy, low on memory or hot (SCRYBE_HOST_BRAKE=0 does this for every run)")
     .addHelpText("after", "\nExamples:\n  scrybe index -P myrepo\n  scrybe index -P myrepo -S primary,gitlab-issues\n  scrybe index --all\n  scrybe index -P myrepo -f -S primary\n  scrybe index -P myrepo --detach  # submit and exit (CI use)")
     .action(async (opts: { projectId?: string; sourceIds?: string; all: boolean; full: boolean; incremental: boolean; branch?: string; contentRef?: string; detach: boolean; brake: boolean }) => {
       if (config.embeddingConfigError) { console.error(`[scrybe] ${config.embeddingConfigError}`); process.exit(1); }
@@ -1516,12 +1516,11 @@ export async function runCli(): Promise<void> {
     });
   program.addCommand(pinDep, { hidden: true });
 
-  // Deprecated daemon kick → daemon refresh
+  // Hidden background trigger used by git hooks; `daemon refresh` is the person-started equivalent.
   daemon.addCommand(
-    createCommand("kick").description("[deprecated] Use: scrybe daemon refresh")
+    createCommand("kick").description("Background reindex trigger used by git hooks (people should use: scrybe daemon refresh)")
       .option("--project-id <id>", "").option("--source-id <id>", "").option("--branch <branch>", "").option("--mode <mode>", "", "incremental")
       .action(async (opts: any) => {
-        warnDeprecated("daemon kick", "daemon refresh");
         const { readPidfile } = await import("./daemon/pidfile.js");
         const pidData = readPidfile();
         if (!pidData || pidData.port <= 0) { console.error("Daemon is not running (no pidfile or port not yet bound)."); process.exit(1); }

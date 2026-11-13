@@ -70,7 +70,7 @@ function Dashboard({ client, onExit }: { client: DaemonClient; onExit: () => voi
       (status.state === "paused" ? client.resume() : client.pause()).catch(() => {});
     }
     if (input === "r") {
-      client.kick({}).catch(() => {});
+      client.kick({ manual: true }).catch(() => {});
     }
   });
 

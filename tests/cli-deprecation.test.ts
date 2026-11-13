@@ -81,12 +81,11 @@ describe("CLI deprecation warnings printed to stderr", () => {
     run(["project", "remove", "--id", "dep-pin-proj"]);
   });
 
-  it("daemon kick: warning printed even when daemon not running", () => {
+  it("daemon kick: hidden background trigger, no deprecation warning", () => {
+    // Git hooks call it on purpose; pointing them at `daemon refresh` would make hook runs person-started.
     const r = run(["daemon", "kick"]);
-    expect(r.stderr).toContain("[deprecated]");
-    expect(r.stderr).toContain("daemon kick");
-    expect(r.stderr).toContain("daemon refresh");
-    // Exits non-zero (daemon not running) — warning still emitted first
+    expect(r.stderr).not.toContain("[deprecated]");
+    expect(r.stderr).toContain("Daemon is not running");
   });
 
   it("pin add: warning printed", () => {

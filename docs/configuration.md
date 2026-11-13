@@ -73,7 +73,7 @@ When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe uses an in-pr
 
 The model is downloaded on first use (~120 MB) and cached under `${DATA_DIR}/models/` (overridable via `SCRYBE_MODEL_CACHE_DIR`). Weights survive reinstalls and npx cache wipes; subsequent runs load from cache.
 
-With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. Once indexing has run, the daemon keeps that worker, and a second copy of the model in memory, for the rest of its life: roughly 250–700 MB depending on the model. Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead and avoid that copy.
+With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. Once indexing has run, the daemon keeps that worker, and a second copy of each local model indexing has used, for the rest of its life: roughly 250–700 MB per model. Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead and avoid that copy.
 
 ### Choosing a local model
 
