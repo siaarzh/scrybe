@@ -60,4 +60,21 @@ describe("status coverage", () => {
       expect.objectContaining({ source_id: "second", state: "building", percent: 25, job_id: "whole-job" }),
     ]);
   });
+
+  it("reports the running job, not a newer one queued behind it", async () => {
+    fixture = await cloneFixture("sample-multi-branch-repo");
+    const branch = getCurrentBranch(fixture);
+    const { addProject } = await import("../src/registry.js");
+    const { getDB } = await import("../src/branch-state.js");
+    addProject({ id: "behind", description: "Queued behind", sources: [
+      { source_id: "code", source_config: { type: "code", root_path: fixture.path, languages: ["ts"] } },
+    ] });
+    const insert = getDB().prepare("INSERT INTO jobs(job_id,project_id,source_id,branch,mode,status,queued_at,origin,type,files_total,files_done) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+    insert.run("running-job", "behind", "code", branch, "full", "running", 1, "daemon", "reindex", 10, 5);
+    insert.run("queued-job", "behind", "code", branch, "incremental", "queued", 2, "daemon", "reindex", null, null);
+    const { getCoverage } = await import("../src/coverage.js");
+    expect(getCoverage("behind")).toEqual([
+      expect.objectContaining({ branch, state: "building", percent: 50, job_id: "running-job" }),
+    ]);
+  });
 });

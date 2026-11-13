@@ -98,7 +98,7 @@ export function getCoverage(projectId?: string): CoverageEntry[] {
           .get(project.id, source.source_id, branch) as CoverageInput["branch_state"];
         const tags = db.prepare("SELECT COUNT(DISTINCT file_path) AS n FROM branch_tags WHERE project_id=? AND source_id=? AND branch=?")
           .get(project.id, source.source_id, branch) as { n: number };
-        const job = db.prepare("SELECT * FROM jobs WHERE project_id=? AND type='reindex' AND (source_id IS NULL OR (source_id=? AND (branch=? OR (branch IS NULL AND ?=1)))) ORDER BY queued_at DESC, rowid DESC LIMIT 1")
+        const job = db.prepare("SELECT * FROM jobs WHERE project_id=? AND type='reindex' AND (source_id IS NULL OR (source_id=? AND (branch=? OR (branch IS NULL AND ?=1)))) ORDER BY status IN ('running','paused') DESC, queued_at DESC, rowid DESC LIMIT 1")
           .get(project.id, source.source_id, branch, branch === head ? 1 : 0) as JobRow | undefined;
         const done = code ? undefined : db.prepare("SELECT MAX(finished_at) AS at FROM jobs WHERE project_id=? AND type='reindex' AND status='done' AND (source_id=? OR source_id IS NULL) AND (branch='*' OR branch IS NULL)")
           .get(project.id, source.source_id) as { at: number | null };
