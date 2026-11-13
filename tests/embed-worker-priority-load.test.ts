@@ -21,7 +21,7 @@ describe.skipIf(!process.env.SCRYBE_RUN_LOAD_TEST || process.platform !== "linux
     const hogs: ChildProcess[] = [];
     try {
       await embedQuery("warm up the query session", localConfig);
-      await embedBatched(["warm up the worker"], localConfig, 64, 0, undefined, undefined, { initialThreads: 4, lowPriority: true });
+      await embedBatched(["warm up the worker"], localConfig, 64, 0, undefined, undefined, { initialThreads: 4 });
 
       for (let i = 0; i < 4; i++) {
         hogs.push(spawn(process.execPath, ["-e", "const e=Date.now()+25000;let x=0;while(Date.now()<e){x++}"], { stdio: "ignore" }));
@@ -31,7 +31,6 @@ describe.skipIf(!process.env.SCRYBE_RUN_LOAD_TEST || process.platform !== "linux
       const indexing = (async () => {
         while (Date.now() < end) {
           await embedBatched(longTexts, localConfig, 64, 0, undefined, undefined, {
-            lowPriority: true,
             beforeMicroBatch: async () => {
               if (Date.now() >= end) throw new Error("STOP");
               microBatches++;

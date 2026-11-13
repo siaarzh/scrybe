@@ -354,8 +354,6 @@ export interface LocalBatchHooks {
   beforeMicroBatch?: () => Promise<void>;
   /** Thread count for the first load of the model. */
   initialThreads?: number;
-  /** True when the host brake governs this run; the embed worker then runs at the lowest OS priority. */
-  lowPriority?: boolean;
 }
 
 /** What the micro-batch planner needs from a loaded model. */

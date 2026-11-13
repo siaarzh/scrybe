@@ -1,9 +1,10 @@
 /**
- * Main-thread side of the embed worker: starts it lazily, sends one request at a time,
- * stops it after an idle period, and turns a crash into an error for the current job.
+ * Main-thread side of the embed worker: starts it on first use, sends one request at a time,
+ * and turns a crash into an error for the current job and in-process embedding from then on.
  */
 import { Worker } from "worker_threads";
 import {
+  embedLocalBatched,
   embedMicroBatches,
   getLocalModelThreads,
   isEmbedWorkerEnabled,
@@ -15,15 +16,8 @@ import {
   type ModelDownloadProgress,
 } from "./local-embedder.js";
 import type { EmbedWorkerData, EmbedWorkerReply, EmbedWorkerRequest } from "./embed-worker.js";
+import { isHostBrakeEnabled } from "./host-brake.js";
 import { installOrtThreadCap } from "./util/ort-thread-cap.js";
-
-const DEFAULT_IDLE_MS = 10 * 60_000;
-
-function resolveIdleMs(): number {
-  const raw = process.env["SCRYBE_EMBED_WORKER_IDLE_MS"];
-  const parsed = raw === undefined ? NaN : Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_IDLE_MS;
-}
 
 function workerUrl(): URL {
   // From TypeScript source (tests) use the built worker; tsx does not resolve `.js` imports inside a worker thread.
@@ -41,75 +35,71 @@ interface Pending {
   onProgress?: (progress: ModelDownloadProgress) => void;
 }
 
+// One embed worker for the process's life (restarting one crashes onnxruntime-node); on globalThis so module resets share it.
+const shared = ((globalThis as { [k: symbol]: unknown })[Symbol.for("scrybe.embedWorker")] ??= { workerStarted: false }) as {
+  workerStarted: boolean;
+  client?: EmbedWorkerClient;
+};
 let warnedPriority = false;
 
 export interface EmbedWorkerState {
   alive: boolean;
   busy: boolean;
   starts: number;
+  /** True once the worker has died; indexing then embeds in this thread for the rest of the process. */
+  failed: boolean;
   lowPriority: boolean;
   lowered: boolean;
   tid: number | null;
 }
 
-/** Shortest gap between two priority switches; a switch inside it is held back and the request runs on the current worker. */
-const PRIORITY_SWITCH_HOLD_MS = 60_000;
-
 export class EmbedWorkerClient {
-  private readonly priorityHoldMs: number;
-  private readonly now: () => number;
-  private lastPrioritySwitch = -Infinity;
   private worker: Worker | undefined;
   private workerLow = false;
   private ready: Promise<void> | undefined;
   private settleReady: { resolve(): void; reject(err: Error): void } | undefined;
   private pending: Pending | undefined;
   private queue: Promise<unknown> = Promise.resolve();
-  private idleTimer: NodeJS.Timeout | undefined;
   private nextId = 1;
-  private closing = false;
-  /** Models loaded in the current worker, with the thread count it last reported. */
+  private closed = false;
+  private failed = false;
+  /** Models loaded in the worker, with the thread count it last reported. */
   private models = new Map<string, number | undefined>();
-  /** Last thread count per model, kept across restarts so a fresh worker loads at the same count. */
+  /** Thread count to load each model at when the worker does not hold it yet. */
   private lastThreads = new Map<string, number | undefined>();
   private starts = 0;
   private tid: number | null = null;
   private lowered = false;
 
-  constructor(opts: { priorityHoldMs?: number; now?: () => number } = {}) {
-    this.priorityHoldMs = opts.priorityHoldMs ?? PRIORITY_SWITCH_HOLD_MS;
-    this.now = opts.now ?? Date.now;
+  state(): EmbedWorkerState {
+    return { alive: !!this.worker, busy: !!this.pending, starts: this.starts, failed: this.failed, lowPriority: this.workerLow, lowered: this.lowered, tid: this.tid };
   }
 
-  state(): EmbedWorkerState {
-    return { alive: !!this.worker, busy: !!this.pending, starts: this.starts, lowPriority: this.workerLow, lowered: this.lowered, tid: this.tid };
+  /** False once the worker has died or could not be started; callers then embed in this thread. */
+  usable(): boolean {
+    return !this.failed;
   }
 
   loadedThreads(modelId: string): { loaded: boolean; threads: number | undefined } {
     return { loaded: this.models.has(modelId), threads: this.models.get(modelId) };
   }
 
-  /** Like loadedThreads, but a model the worker dropped while idle still reports the count a fresh worker will load. */
+  /** Like loadedThreads, but a model the worker has not loaded yet reports the count it will load at. */
   sessionThreads(modelId: string): { loaded: boolean; threads: number | undefined } {
     if (this.models.has(modelId)) return this.loadedThreads(modelId);
     return { loaded: this.lastThreads.has(modelId), threads: this.lastThreads.get(modelId) };
   }
 
-  async load(
-    modelId: string,
-    threads: number | undefined,
-    lowPriority: boolean,
-    onProgress?: (progress: ModelDownloadProgress) => void,
-  ): Promise<LocalModelInfo> {
-    const reply = await this.call({ type: "load", modelId, ...(threads !== undefined && { threads }) }, lowPriority, onProgress);
+  async load(modelId: string, threads: number | undefined, onProgress?: (progress: ModelDownloadProgress) => void): Promise<LocalModelInfo> {
+    const reply = await this.call({ type: "load", modelId, ...(threads !== undefined && { threads }) }, onProgress);
     if (reply?.type !== "loaded") throw new Error("Local embedding worker gave an unexpected reply to load");
     this.noteThreads(modelId, reply.threads);
     return { maxSeqTokens: reply.maxSeqTokens, tokenizerTruncates: reply.tokenizerTruncates, threads: reply.threads };
   }
 
-  async run(modelId: string, texts: string[], lowPriority: boolean): Promise<number[][]> {
+  async run(modelId: string, texts: string[]): Promise<number[][]> {
     const threads = this.lastThreads.get(modelId);
-    const reply = await this.call({ type: "run", modelId, texts, ...(threads !== undefined && { threads }) }, lowPriority);
+    const reply = await this.call({ type: "run", modelId, texts, ...(threads !== undefined && { threads }) });
     if (reply?.type !== "vectors") throw new Error("Local embedding worker gave an unexpected reply to run");
     this.noteThreads(modelId, reply.threads);
     const rows: number[][] = [];
@@ -120,23 +110,20 @@ export class EmbedWorkerClient {
   /** Reloads the model at a new thread count; when the worker does not hold it, the next load uses that count. */
   async reload(modelId: string, threads: number): Promise<void> {
     if (!Number.isSafeInteger(threads) || threads < 1) throw new RangeError("threads must be a positive integer");
-    const reply = await this.call({ type: "reload", modelId, threads }, undefined, undefined, modelId);
+    const reply = await this.call({ type: "reload", modelId, threads }, undefined, modelId);
     if (reply?.type === "reloaded") this.noteThreads(modelId, reply.threads);
     else if (reply === undefined) this.lastThreads.set(modelId, threads);
   }
 
-  /** Waits for the in-flight request (up to `timeoutMs`), then stops the worker. */
+  /** Waits for the in-flight request (up to `timeoutMs`) and refuses new ones; the worker ends with the process. */
   async shutdown(timeoutMs = 30_000): Promise<void> {
-    this.closing = true;
-    this.clearIdle();
+    this.closed = true;
     let timer: NodeJS.Timeout | undefined;
-    const drained = await Promise.race([
-      this.queue.then(() => true),
-      new Promise<boolean>((r) => { timer = setTimeout(() => r(false), timeoutMs); timer.unref(); }),
+    await Promise.race([
+      this.queue,
+      new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); timer.unref(); }),
     ]);
     clearTimeout(timer);
-    if (drained) await this.stop();
-    this.closing = false;
   }
 
   private noteThreads(modelId: string, threads: number | undefined): void {
@@ -150,23 +137,17 @@ export class EmbedWorkerClient {
     return p;
   }
 
-  /** `lowPriority` undefined keeps whatever worker is running; `requireModel` skips the call unless the worker holds that model. */
+  /** `requireModel` skips the call unless the worker holds that model. */
   private call(
     body: RequestBody,
-    lowPriority: boolean | undefined,
     onProgress?: (progress: ModelDownloadProgress) => void,
     requireModel?: string,
   ): Promise<EmbedWorkerReply | undefined> {
     return this.enqueue(async () => {
-      if (this.closing) throw new Error("Local embedding worker is shutting down");
+      if (this.closed) throw new Error("Local embedding worker is shutting down");
+      if (this.failed) throw new Error("Local embedding worker is not running");
       if (requireModel !== undefined && (!this.worker || !this.models.has(requireModel))) return undefined;
-      this.clearIdle();
-      // Priority is fixed per worker (a lowered thread cannot raise itself again), so a change restarts it between requests.
-      if (this.worker && lowPriority !== undefined && this.workerLow !== lowPriority && this.now() - this.lastPrioritySwitch >= this.priorityHoldMs) {
-        this.lastPrioritySwitch = this.now();
-        await this.stop();
-      }
-      if (!this.worker) await this.start(lowPriority ?? false);
+      if (!this.worker) await this.start();
       const w = this.worker!;
       try {
         w.ref();
@@ -177,24 +158,25 @@ export class EmbedWorkerClient {
           w.postMessage({ ...body, id } as EmbedWorkerRequest);
         });
       } finally {
-        if (this.worker === w) {
-          w.unref();
-          this.armIdle();
-        }
+        if (this.worker === w) w.unref();
       }
     });
   }
 
-  private async start(lowPriority: boolean): Promise<void> {
-    // onnxruntime-node is not context-aware: a later worker can load it only while this thread holds it.
+  private async start(): Promise<void> {
+    if (shared.workerStarted) {
+      this.markFailed("another embed worker already ran in this process");
+      throw new Error("Local embedding worker is not running");
+    }
+    shared.workerStarted = true;
+    // onnxruntime-node is not context-aware: the worker can load it only while this thread holds it.
     await installOrtThreadCap();
+    // Priority is fixed for the worker's life (a lowered thread cannot raise itself again).
+    const lowPriority = isHostBrakeEnabled();
     const data: EmbedWorkerData = { lowPriority };
     const w = new Worker(workerUrl(), { workerData: data });
     this.worker = w;
     this.workerLow = lowPriority;
-    this.models.clear();
-    this.tid = null;
-    this.lowered = false;
     this.starts++;
     this.ready = new Promise<void>((resolve, reject) => { this.settleReady = { resolve, reject }; });
     this.ready.catch(() => {});
@@ -234,9 +216,10 @@ export class EmbedWorkerClient {
 
   private onFailure(w: Worker, message: string): void {
     if (w !== this.worker) return;
+    w.unref();
     this.worker = undefined;
     this.models.clear();
-    this.clearIdle();
+    this.markFailed(message);
     const err = new Error(`${message}. Re-run the index to continue.`);
     this.settleReady?.reject(err);
     const p = this.pending;
@@ -244,37 +227,21 @@ export class EmbedWorkerClient {
     p?.reject(err);
   }
 
-  /** Only ever called between requests. */
-  private async stop(): Promise<void> {
-    const w = this.worker;
-    // Never terminate during a request: killing a worker inside a native ORT run aborts the whole process.
-    if (!w || this.pending) return;
-    this.worker = undefined;
-    this.models.clear();
-    this.clearIdle();
-    await w.terminate();
-  }
-
-  private armIdle(): void {
-    this.clearIdle();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = undefined;
-      void this.enqueue(() => this.stop());
-    }, resolveIdleMs());
-    this.idleTimer.unref();
-  }
-
-  private clearIdle(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = undefined;
+  private markFailed(reason: string): void {
+    if (this.failed) return;
+    this.failed = true;
+    console.error(`[scrybe] ${reason}; indexing embeds in the main thread until the daemon restarts`);
   }
 }
 
-let client: EmbedWorkerClient | undefined;
-
 export function getEmbedWorkerClient(): EmbedWorkerClient {
-  client ??= new EmbedWorkerClient();
-  return client;
+  shared.client ??= new EmbedWorkerClient();
+  return shared.client;
+}
+
+/** True when indexing embeds through the worker: enabled, and the worker has not died. */
+function indexingUsesWorker(): boolean {
+  return isEmbedWorkerEnabled() && getEmbedWorkerClient().usable();
 }
 
 /** Indexing embed through the worker; the micro-batch loop and its hook stay on this thread. */
@@ -286,24 +253,24 @@ export async function embedLocalBatchedViaWorker(
   hooks?: LocalBatchHooks,
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
+  if (!indexingUsesWorker()) return embedLocalBatched(texts, opts, batchSize, onDownloadProgress, hooks);
   const c = getEmbedWorkerClient();
-  const low = hooks?.lowPriority === true;
-  const info = await c.load(opts.modelId, hooks?.initialThreads, low, onDownloadProgress);
-  return embedMicroBatches(texts, opts, batchSize, info, (group) => c.run(opts.modelId, group, low), hooks?.beforeMicroBatch);
+  const info = await c.load(opts.modelId, hooks?.initialThreads, onDownloadProgress);
+  return embedMicroBatches(texts, opts, batchSize, info, (group) => c.run(opts.modelId, group), hooks?.beforeMicroBatch);
 }
 
-/** Thread count of the session that indexes: the worker's when it is on, else this thread's. */
+/** Thread count of the session that indexes: the worker's when it is in use, else this thread's. */
 export function indexingModelThreads(modelId: string): { loaded: boolean; threads: number | undefined } {
-  if (isEmbedWorkerEnabled()) return getEmbedWorkerClient().sessionThreads(modelId);
+  if (indexingUsesWorker()) return getEmbedWorkerClient().sessionThreads(modelId);
   return { loaded: isLocalModelLoaded(modelId), threads: getLocalModelThreads(modelId) };
 }
 
 export function reloadIndexingModel(modelId: string, threads: number): Promise<void> {
-  if (isEmbedWorkerEnabled()) return getEmbedWorkerClient().reload(modelId, threads);
+  if (indexingUsesWorker()) return getEmbedWorkerClient().reload(modelId, threads);
   return reloadLocalModel(modelId, threads);
 }
 
-/** Waits for the in-flight request, then stops the worker; no-op when it never started. */
+/** Waits for the in-flight request and refuses new ones; the worker itself ends with the process. */
 export async function shutdownEmbedWorker(timeoutMs?: number): Promise<void> {
-  await client?.shutdown(timeoutMs);
+  await shared.client?.shutdown(timeoutMs);
 }

@@ -73,7 +73,7 @@ When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe uses an in-pr
 
 The model is downloaded on first use (~120 MB) and cached under `${DATA_DIR}/models/` (overridable via `SCRYBE_MODEL_CACHE_DIR`). Weights survive reinstalls and npx cache wipes; subsequent runs load from cache.
 
-With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. While indexing, that worker holds one extra copy of the model in memory; it is released after 10 idle minutes (`SCRYBE_EMBED_WORKER_IDLE_MS`). Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead.
+With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. Once indexing has run, the daemon keeps that worker, and a second copy of the model in memory, for the rest of its life: roughly 250–700 MB depending on the model. Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead and avoid that copy.
 
 ### Choosing a local model
 
@@ -131,8 +131,7 @@ Used for `ticket` and other knowledge sources. Falls back to the code embedding 
 | `SCRYBE_INDEX_THREADS`         | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; anything else is ignored with a warning. When unset, background indexing uses at most half the cores and a reindex you start yourself uses all of them. |
 | `SCRYBE_HOST_BRAKE`            | `1`     | Set `0` to turn off host-brake pausing and thread capping everywhere. `scrybe index --no-brake` turns it off for a single run. See [daemon.md](daemon.md#background-indexing-and-the-host-brake). |
 | `SCRYBE_BRAKE_PARK_RSS_MB`     | midpoint of `SCRYBE_DAEMON_MAX_RSS_MB` and `SCRYBE_DAEMON_MAX_RSS_HARD_MB` | Own RSS (MB) above which a running job parks itself so the daemon can restart and re-queue it. A value below `SCRYBE_DAEMON_MAX_RSS_MB` is raised to it; one at or above `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is lowered to just under it. Parking is off when either daemon RSS ceiling is `0`. |
-| `SCRYBE_EMBED_WORKER`          | `1`     | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread. |
-| `SCRYBE_EMBED_WORKER_IDLE_MS`  | `600000` | How long (ms) the indexing worker thread stays idle before it is stopped and the model copy it holds is released. |
+| `SCRYBE_EMBED_WORKER`          | `1`     | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread, which keeps a second copy of the model in memory for the daemon's life once indexing has run. |
 
 ### `.scrybeignore`
 

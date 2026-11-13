@@ -1,6 +1,9 @@
 // The worker runs from dist/, so build before running this file.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+// One worker serves the whole file, as in the daemon: tests share it and run in order.
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EmbeddingConfig } from "../src/types.js";
 
@@ -17,12 +20,12 @@ vi.mock("../src/indexer.js", () => ({
   indexProject: vi.fn(),
 }));
 
-/** Nice value per thread of this process, from field 19 of /proc/self/task/<tid>/stat. */
-function threadNice(): Map<number, number> {
+/** Nice value per thread of a process, from field 19 of /proc/<pid>/task/<tid>/stat. */
+function threadNice(pid: number | "self" = "self"): Map<number, number> {
   const out = new Map<number, number>();
-  for (const tid of readdirSync("/proc/self/task")) {
+  for (const tid of readdirSync(`/proc/${pid}/task`)) {
     try {
-      const stat = readFileSync(`/proc/self/task/${tid}/stat`, "utf8");
+      const stat = readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
       out.set(Number(tid), Number(fields[16]));
     } catch { /* thread exited */ }
@@ -38,38 +41,41 @@ function cosine(a: number[], b: number[]): number {
 
 const result = { files_scanned: 0, chunks_prepared: 0, files_reindexed: 0, files_removed: 0 };
 const longTexts = Array.from({ length: 48 }, (_, i) => `function handler${i}(input) { return input.map((x) => x * ${i}); }\n`.repeat(40));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed worker", () => {
+  // Runs after the shared setup, which resets modules and turns the worker and the brake off for every test.
   beforeEach(() => {
     process.env["SCRYBE_MODEL_CACHE_DIR"] = cacheDir;
     process.env["SCRYBE_EMBED_WORKER"] = "1";
     delete process.env["SCRYBE_INDEX_THREADS"];
-    delete process.env["SCRYBE_EMBED_WORKER_IDLE_MS"];
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     h.impl = null;
+  });
+
+  afterAll(async () => {
     const { shutdownEmbedWorker } = await import("../src/embed-worker-client.js");
     await shutdownEmbedWorker();
     delete process.env["SCRYBE_MODEL_CACHE_DIR"];
-    delete process.env["SCRYBE_EMBED_WORKER_IDLE_MS"];
   });
 
   it("runs the worker's inference threads at nice 19 and leaves the main thread at 0", async () => {
-    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
-    const client = new EmbedWorkerClient();
+    delete process.env["SCRYBE_HOST_BRAKE"];
+    const { getEmbedWorkerClient } = await import("../src/embed-worker-client.js");
+    const client = getEmbedWorkerClient();
     const before = new Set(threadNice().keys());
-    await client.load(modelId, 2, true);
-    await client.run(modelId, texts, true);
+    await client.load(modelId, 2);
+    await client.run(modelId, texts);
     const nice = threadNice();
     const state = client.state();
-    expect(state.lowered).toBe(true);
+    expect(state).toMatchObject({ starts: 1, lowPriority: true, lowered: true });
     expect(nice.get(process.pid)).toBe(0);
     expect(nice.get(state.tid!)).toBe(19);
     const newLow = [...nice].filter(([tid, n]) => !before.has(tid) && n === 19);
     // The worker thread plus at least one ORT pool thread it created.
     expect(newLow.length).toBeGreaterThanOrEqual(2);
-    await client.shutdown();
   });
 
   it("returns the same vectors as in-process embedding", async () => {
@@ -94,7 +100,6 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed w
       const { embedBatched } = await import("../src/embedder.js");
       const hooks = {
         initialThreads: 1,
-        lowPriority: true,
         beforeMicroBatch: async () => { if (o.signal?.aborted) throw new Error("INDEX_CANCELLED"); },
       };
       runs++;
@@ -115,7 +120,7 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed w
     h.impl = async () => {
       const { embedBatched } = await import("../src/embedder.js");
       runs++;
-      const v = await embedBatched(texts, localConfig, 64, 0, undefined, undefined, { lowPriority: true });
+      const v = await embedBatched(texts, localConfig, 64, 0);
       expect(v).toHaveLength(4);
       return result;
     };
@@ -125,74 +130,84 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed w
     expect(client.state().starts).toBe(1);
   });
 
-  it("switches worker priority at most once per hold period, running on the current worker meanwhile", async () => {
-    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
-    let now = 1_000_000;
-    const client = new EmbedWorkerClient({ priorityHoldMs: 60_000, now: () => now });
-    await client.load(modelId, 1, true);
-    expect(client.state()).toMatchObject({ starts: 1, lowPriority: true });
-    await client.run(modelId, texts, false);
-    expect(client.state()).toMatchObject({ starts: 2, lowPriority: false });
-    now += 10_000;
-    expect(await client.run(modelId, texts, true)).toHaveLength(4);
-    await client.run(modelId, texts, false);
-    expect(client.state()).toMatchObject({ starts: 2, lowPriority: false });
-    now += 60_000;
-    await client.run(modelId, texts, true);
-    expect(client.state()).toMatchObject({ starts: 3, lowPriority: true });
-    await client.shutdown();
-  });
-
   it("reloads at a new thread count through the worker and reports it", async () => {
-    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
-    const client = new EmbedWorkerClient();
-    await client.load(modelId, 2, false);
+    const { getEmbedWorkerClient } = await import("../src/embed-worker-client.js");
+    const client = getEmbedWorkerClient();
+    await client.reload(modelId, 2);
     expect(client.loadedThreads(modelId)).toEqual({ loaded: true, threads: 2 });
-    // The brake is off for this run, so the worker keeps normal priority.
-    expect(threadNice().get(client.state().tid!)).toBe(0);
     await client.reload(modelId, 1);
     expect(client.loadedThreads(modelId)).toEqual({ loaded: true, threads: 1 });
-    const [v] = await client.run(modelId, ["after reload"], false);
+    const [v] = await client.run(modelId, ["after reload"]);
     expect(v).toHaveLength(384);
     expect(client.loadedThreads(modelId).threads).toBe(1);
     await expect(client.reload(modelId, 0)).rejects.toThrow(/positive integer/);
     // An error raised inside the worker comes back as a rejection and leaves the worker running.
-    const raw = client as unknown as { call(body: object, low: undefined, p: undefined, m: string): Promise<unknown> };
-    await expect(raw.call({ type: "reload", modelId, threads: 0 }, undefined, undefined, modelId)).rejects.toThrow(/positive integer/);
+    const raw = client as unknown as { call(body: object, p: undefined, m: string): Promise<unknown> };
+    await expect(raw.call({ type: "reload", modelId, threads: 0 }, undefined, modelId)).rejects.toThrow(/positive integer/);
     expect(client.state()).toMatchObject({ alive: true, starts: 1 });
-    await client.shutdown();
   });
 
-  it("stops after the idle timeout and starts a fresh worker on the next call", async () => {
-    process.env["SCRYBE_EMBED_WORKER_IDLE_MS"] = "300";
-    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
-    const client = new EmbedWorkerClient();
-    await client.load(modelId, 1, true);
-    expect(client.state().alive).toBe(true);
-    await vi.waitFor(() => expect(client.state().alive).toBe(false), { timeout: 5_000 });
-    expect(client.loadedThreads(modelId).loaded).toBe(false);
-    expect(client.sessionThreads(modelId)).toEqual({ loaded: true, threads: 1 });
-    // A reload while stopped starts nothing; the next worker loads at the new count.
-    await client.reload(modelId, 2);
-    expect(client.state()).toMatchObject({ alive: false, starts: 1 });
-    const [v] = await client.run(modelId, ["again"], true);
-    expect(v).toHaveLength(384);
-    expect(client.state()).toMatchObject({ alive: true, starts: 2 });
-    expect(client.loadedThreads(modelId)).toEqual({ loaded: true, threads: 2 });
-    await client.shutdown();
+  it("serves several jobs separated by idle time on the same worker", async () => {
+    const { submitSourceJob, getJobStatus } = await import("../src/jobs.js");
+    const { getEmbedWorkerClient } = await import("../src/embed-worker-client.js");
+    const client = getEmbedWorkerClient();
+    const tid = client.state().tid;
+    h.impl = async () => {
+      const { embedBatched } = await import("../src/embedder.js");
+      const v = await embedBatched(texts, localConfig, 64, 0, undefined, undefined, { initialThreads: 1 });
+      expect(v).toHaveLength(4);
+      return result;
+    };
+    for (let i = 0; i < 4; i++) {
+      const job = submitSourceJob("p", "s", "incremental") as string;
+      await vi.waitFor(() => expect(getJobStatus(job)?.status).toBe("done"), { timeout: 20_000 });
+      await sleep(1_500);
+    }
+    expect(client.state()).toMatchObject({ alive: true, busy: false, starts: 1, tid });
   });
 
-  it("starts a fresh worker after the old one died", async () => {
-    const { EmbedWorkerClient } = await import("../src/embed-worker-client.js");
-    const client = new EmbedWorkerClient();
-    await client.load(modelId, 1, true);
-    // Idle here, so stopping it from outside is safe.
-    await (client as unknown as { worker: { terminate(): Promise<number> } }).worker.terminate();
-    await vi.waitFor(() => expect(client.state().alive).toBe(false));
-    const [v] = await client.run(modelId, ["after a crash"], true);
-    expect(v).toHaveLength(384);
-    expect(client.state().starts).toBe(2);
-    await client.shutdown();
+  it("runs a --no-brake job on the existing worker at the priority it was created with", async () => {
+    delete process.env["SCRYBE_HOST_BRAKE"];
+    const { submitSourceJob, getJobStatus } = await import("../src/jobs.js");
+    const { getEmbedWorkerClient } = await import("../src/embed-worker-client.js");
+    const client = getEmbedWorkerClient();
+    let gate: unknown = "unset";
+    h.impl = async ([, , , o]: any[]) => {
+      const { embedBatched } = await import("../src/embedder.js");
+      gate = o.gate;
+      const v = await embedBatched(texts, localConfig, 64, 0);
+      expect(v).toHaveLength(4);
+      return result;
+    };
+    const job = submitSourceJob("p", "s", "incremental", undefined, undefined, undefined, { brake: false }) as string;
+    await vi.waitFor(() => expect(getJobStatus(job)?.status).toBe("done"), { timeout: 20_000 });
+    expect(gate).toBeUndefined();
+    const state = client.state();
+    expect(state).toMatchObject({ alive: true, starts: 1, lowPriority: true });
+    expect(threadNice().get(state.tid!)).toBe(19);
+  });
+
+  it("starts the worker at normal priority when SCRYBE_HOST_BRAKE=0", () => {
+    const clientUrl = new URL("../dist/embed-worker-client.js", import.meta.url).href;
+    const script = [
+      `const { getEmbedWorkerClient } = await import(${JSON.stringify(clientUrl)});`,
+      `const c = getEmbedWorkerClient();`,
+      `await c.load(${JSON.stringify(modelId)}, 1);`,
+      `const s = c.state();`,
+      `const stat = (await import("node:fs")).readFileSync("/proc/self/task/" + s.tid + "/stat", "utf8");`,
+      `console.log(JSON.stringify({ ...s, nice: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[16]) }));`,
+      `process.exit(0);`,
+    ].join("\n");
+    // A script file, not -e: the worker inherits the parent's exec flags.
+    const file = join(mkdtempSync(join(tmpdir(), "scrybe-embed-worker-")), "probe.mjs");
+    writeFileSync(file, script);
+    const out = execFileSync(process.execPath, [file], {
+      env: { ...process.env, SCRYBE_HOST_BRAKE: "0", SCRYBE_EMBED_WORKER: "1", SCRYBE_MODEL_CACHE_DIR: cacheDir },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const state = JSON.parse(out.trim().split("\n").pop()!);
+    expect(state).toMatchObject({ starts: 1, lowPriority: false, lowered: false, nice: 0 });
   });
 
   it("keeps indexing in-process when SCRYBE_EMBED_WORKER=0", async () => {
@@ -200,10 +215,46 @@ describe.skipIf(process.platform !== "linux" || !existsSync(modelPath))("embed w
     const { embedBatched } = await import("../src/embedder.js");
     const { getEmbedWorkerClient } = await import("../src/embed-worker-client.js");
     const { isEmbedWorkerEnabled, isLocalModelLoaded } = await import("../src/local-embedder.js");
+    const load = vi.spyOn(getEmbedWorkerClient(), "load");
     expect(isEmbedWorkerEnabled()).toBe(false);
     const v = await embedBatched(texts, localConfig, 64, 0);
     expect(v).toHaveLength(4);
     expect(isLocalModelLoaded(modelId)).toBe(true);
-    expect(getEmbedWorkerClient().state().starts).toBe(0);
+    expect(load).not.toHaveBeenCalled();
+    load.mockRestore();
+  });
+
+  // Last: it ends the worker for the rest of the file.
+  it("fails the job when the worker dies, then indexes in-process without starting another worker", async () => {
+    const { submitSourceJob, getJobStatus } = await import("../src/jobs.js");
+    const { getEmbedWorkerClient, indexingModelThreads } = await import("../src/embed-worker-client.js");
+    const { getLocalModelThreads } = await import("../src/local-embedder.js");
+    const client = getEmbedWorkerClient();
+    h.impl = async () => {
+      const { embedBatched } = await import("../src/embedder.js");
+      await embedBatched(longTexts, localConfig, 64, 0, undefined, undefined, { initialThreads: 1 });
+      return result;
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = submitSourceJob("p", "s", "incremental") as string;
+    await vi.waitFor(() => expect(client.state().busy).toBe(true), { timeout: 20_000, interval: 2 });
+    // Report an exit without killing the thread: terminating mid-inference would abort the process.
+    (client as unknown as { worker: { emit(e: string, code: number): void } }).worker.emit("exit", 1);
+    await vi.waitFor(() => expect(getJobStatus(first)?.status).toBe("failed"), { timeout: 20_000 });
+    expect(JSON.stringify(getJobStatus(first))).toMatch(/Re-run the index to continue/);
+    expect(client.state()).toMatchObject({ alive: false, failed: true, starts: 1 });
+    expect(errors.mock.calls.filter(([m]) => /indexing embeds in the main thread/.test(String(m)))).toHaveLength(1);
+    errors.mockRestore();
+
+    h.impl = async () => {
+      const { embedBatched } = await import("../src/embedder.js");
+      const v = await embedBatched(texts, localConfig, 64, 0);
+      expect(v).toHaveLength(4);
+      return result;
+    };
+    const second = submitSourceJob("p", "s", "incremental") as string;
+    await vi.waitFor(() => expect(getJobStatus(second)?.status).toBe("done"), { timeout: 20_000 });
+    expect(client.state()).toMatchObject({ alive: false, failed: true, starts: 1 });
+    expect(indexingModelThreads(modelId)).toEqual({ loaded: true, threads: getLocalModelThreads(modelId) });
   });
 });
