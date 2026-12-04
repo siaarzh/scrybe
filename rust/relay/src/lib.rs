@@ -22,6 +22,8 @@ const CALL_START_BUDGET: Duration = Duration::from_secs(15);
 const INIT_START_BUDGET: Duration = Duration::from_secs(30);
 const POLL_EVERY_MS: u64 = 2_000;
 const POLL_FOR_MS: u64 = 300_000;
+/// The background watcher holds up no caller, so it can wait out a server busy embedding.
+const WATCH_HEALTH_WAIT: Duration = Duration::from_secs(10);
 /// The first version whose index format an older server can't read.
 const UPGRADE_BOUNDARY: [u64; 3] = [0, 34, 0];
 const OUT_OF_DATE: &str = "Run: scrybe daemon restart --force   (then reconnect)\n\nscrybe v0.34.0 upgraded lancedb. The running daemon is still on the old version\nand cannot use the new on-disk format helpers. Stop + start refreshes the daemon\nwith the new lancedb binary. Existing data is preserved (lancedb 0.27 reads\n0.14-written tables transparently).\n\nIf the stop command fails with EPERM on Windows, close all Claude Code / IDE\nsessions first — they hold the lancedb native binding open.";
@@ -214,11 +216,12 @@ struct State {
     /// The pid and port of the server whose version was last looked at.
     checked: Option<(Option<String>, u16)>,
     warned_version: Option<String>,
+    last_probe: Option<Instant>,
 }
 
 impl State {
     fn new() -> Self {
-        State { mode: Mode::Unknown, poll_until: None, tools: None, daemon_pid: None, checked: None, warned_version: None }
+        State { mode: Mode::Unknown, poll_until: None, tools: None, daemon_pid: None, checked: None, warned_version: None, last_probe: None }
     }
 }
 
@@ -241,6 +244,8 @@ struct Relay<W: Write + Send> {
     cold_budget: Duration,
     version: &'static str,
     poll_for: Duration,
+    /// How often a session still without its server looks again once `poll_for` has run out.
+    slow_poll: Duration,
     state: Mutex<State>,
     start_gate: Mutex<Option<Instant>>,
     starter_running: Arc<AtomicBool>,
@@ -340,6 +345,15 @@ impl<W: Write + Send> Relay<W> {
         if notify {
             self.list_changed();
         }
+    }
+
+    /// Goes offline, saying why on standard error the first time, where the client keeps its server log.
+    fn degrade(&self, why: &str) {
+        let entering = !self.state.lock().unwrap_or_else(|e| e.into_inner()).mode.not_serving();
+        if entering {
+            let _ = writeln!(std::io::stderr(), "[scrybe] server unavailable: {why}; only the offline tools are listed until it answers");
+        }
+        self.set_mode(Mode::Degraded);
     }
 
     fn list_changed(&self) {
@@ -487,7 +501,14 @@ impl<W: Write + Send> Relay<W> {
         let port = self.ensure(first.unwrap_or(Duration::ZERO), may_start);
         let config_present = data_dir().join("config.json").exists();
         let Some(m) = port.and_then(|p| self.manifest(p)) else {
-            self.set_mode(Mode::Degraded);
+            let why = match port {
+                Some(p) => format!("the server on port {p} sent no tool list"),
+                None => match pidfile_port() {
+                    Some(p) => format!("the server on port {p} didn't answer its health check in time"),
+                    None => "no server is running".to_string(),
+                },
+            };
+            self.degrade(&why);
             return offline_tools(config_present);
         };
         self.learn(&m);
@@ -543,7 +564,7 @@ impl<W: Write + Send> Relay<W> {
                 Err(RpcFail::Unreachable(message)) => failure = message,
             }
         }
-        self.set_mode(Mode::Degraded);
+        self.degrade(&failure);
         self.offline_answer(json::bare(name_raw).unwrap_or(""), &failure)
     }
 
@@ -596,12 +617,30 @@ impl<W: Write + Send> Relay<W> {
 
     /// While degraded: has the server come back? While serving: did it restart with a different tool list?
     fn watch_tick(&self) {
-        let (mode, polling) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.mode, st.poll_until.is_some_and(|t| Instant::now() < t))
-        };
-        if mode.not_serving() && polling {
-            if let Some(m) = pidfile_port().filter(|p| health(*p, Duration::from_secs(2)) == Health::Up).and_then(|p| self.manifest(p)) {
+        if self.watch_due() {
+            if let Some(port) = pidfile_port() {
+                self.probe_back(port);
+            }
+        }
+    }
+
+    /// Every tick for `poll_for` after going offline, then every `slow_poll` for as long as the session lasts.
+    fn watch_due(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.mode.not_serving() {
+            return false;
+        }
+        let now = Instant::now();
+        let due = st.poll_until.is_some_and(|t| now < t) || st.last_probe.map_or(true, |t| now.duration_since(t) >= self.slow_poll);
+        if due {
+            st.last_probe = Some(now);
+        }
+        due
+    }
+
+    fn probe_back(&self, port: u16) {
+        if health(port, WATCH_HEALTH_WAIT) == Health::Up {
+            if let Some(m) = self.manifest(port) {
                 self.learn(&m);
             }
         }
@@ -706,6 +745,7 @@ fn cold_budget_from(raw: Option<String>) -> Duration {
 /// Serves the client on standard input until it goes. `start_cmd` is run when a server is needed.
 pub fn run(start_cmd: Vec<String>) -> ! {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let beat = wait_from(std::env::var("SCRYBE_DAEMON_HEARTBEAT_MS").ok(), 30_000);
     let relay = Arc::new(Relay {
         out: Mutex::new(std::io::stdout()),
         client_id: format!("relay:{}:{started}", std::process::id()),
@@ -714,12 +754,12 @@ pub fn run(start_cmd: Vec<String>) -> ! {
         cold_budget: cold_budget_from(std::env::var("SCRYBE_MCP_COLD_START_WAIT_MS").ok()),
         version: VERSION,
         poll_for: wait_from(std::env::var("SCRYBE_MCP_LISTCHANGED_POLL_CEILING_MS").ok(), POLL_FOR_MS),
+        slow_poll: beat,
         state: Mutex::new(State::new()),
         start_gate: Mutex::new(None),
         starter_running: Arc::new(AtomicBool::new(false)),
         resolved: AtomicBool::new(false),
     });
-    let beat = wait_from(std::env::var("SCRYBE_DAEMON_HEARTBEAT_MS").ok(), 30_000);
     let poll = wait_from(std::env::var("SCRYBE_MCP_LISTCHANGED_POLL_INTERVAL_MS").ok(), POLL_EVERY_MS);
     let watcher = relay.clone();
     std::thread::spawn(move || watch_loop(&watcher, beat, poll));
@@ -924,6 +964,7 @@ mod tests {
             cold_budget: Duration::ZERO,
             version: "0.54.0",
             poll_for: Duration::from_millis(POLL_FOR_MS),
+            slow_poll: Duration::from_secs(30),
             state: Mutex::new(State::new()),
             start_gate: Mutex::new(None),
             starter_running: Arc::new(AtomicBool::new(false)),
@@ -970,6 +1011,48 @@ mod tests {
         assert_eq!(written(&r).matches("list_changed").count(), 1);
         r.set_mode(Mode::Serving);
         assert_eq!(written(&r).matches("list_changed").count(), 2);
+    }
+
+    #[test]
+    fn an_offline_session_keeps_looking_after_the_quick_polls_run_out() {
+        let r = test_relay();
+        assert!(!r.watch_due(), "a serving or new session isn't watched");
+        r.degrade("test");
+        assert!(r.watch_due() && r.watch_due(), "every tick inside the quick window");
+        r.state.lock().unwrap().poll_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!r.watch_due(), "the last look was just now");
+        r.state.lock().unwrap().last_probe = Some(Instant::now() - Duration::from_secs(31));
+        assert!(r.watch_due(), "once a slow interval has passed");
+        assert!(!r.watch_due());
+        r.set_mode(Mode::Serving);
+        r.state.lock().unwrap().last_probe = None;
+        assert!(!r.watch_due());
+    }
+
+    #[test]
+    fn a_server_slow_to_answer_its_health_check_is_found_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let bodies = [r#"{"ok":true}"#, r#"{"daemon_version":"0.54.0","tools":[{"name":"search_code"}]}"#];
+            for (i, body) in bodies.iter().enumerate() {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).unwrap();
+                if i == 0 {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            }
+        });
+        let r = test_relay();
+        r.set_mode(Mode::Serving);
+        r.degrade("test");
+        r.probe_back(port);
+        server.join().unwrap();
+        assert_eq!(r.state.lock().unwrap().mode, Mode::Serving);
+        assert_eq!(r.state.lock().unwrap().tools.as_deref(), Some(r#"[{"name":"search_code"}]"#));
+        assert_eq!(written(&r).matches("list_changed").count(), 2, "told once going offline and once coming back");
     }
 
     #[test]
