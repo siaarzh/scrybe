@@ -20,6 +20,11 @@ jobs:
           node-version: "22.x"
           registry-url: "https://registry.npmjs.org"
 
+      # Trusted publishing (OIDC) needs npm >= 11.5.1; Node 22 bundles npm 10.
+      # This runs before `npm ci` because npm 10 also rejects the lockfile
+      # whenever a newer @types/node is published than the lock holds.
+      - run: npm install -g npm@11
+
       - run: npm ci
 
       - run: npm run build
@@ -31,13 +36,13 @@ jobs:
       # the full suite is run locally/offline (the model is cached there) before tagging.
       # If a network-free model fixture is added later, restore `npm test` here.
 
-      # Trusted publishing (OIDC) needs npm >= 11.5.1; Node 22 bundles npm 10.
-      # NPM_TOKEN stays as a fallback until a release shows _npmUser "GitHub Actions".
-      - run: npm install -g npm@11
-
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Keyless publishing only. NODE_AUTH_TOKEN is deliberately NOT set: every
+      # npm token on this account has expired, and npm stops letting
+      # bypass-2FA tokens publish in January 2027. Without a token, npm cannot
+      # fall back silently, so a refused OIDC exchange fails loudly here.
+      # --loglevel verbose prints the reason the exchange was refused.
+      # A successful run shows `npm view scrybe-cli@<ver> _npmUser` = "GitHub Actions".
+      - run: npm publish --provenance --access public --loglevel verbose
 
       - name: Create GitHub Release from CHANGELOG
         env:
