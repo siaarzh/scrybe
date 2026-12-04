@@ -9,6 +9,12 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ---
 
+## [0.54.2] — 2026-12-04
+
+Re-release of 0.54.1, which never reached npm: that publish failed and no package was produced. The code is identical to 0.54.1 — see the 0.54.1 entry in `CHANGELOG.md` for what it contains. If you are on 0.54.0, install 0.54.2 to pick it up.
+
+---
+
 ## [0.54.1] — 2026-11-26
 
 ### Security
@@ -69,29 +75,18 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ---
 
-## [0.52.0] — 2026-09-24
-
-### Added
-
-- **MCP over HTTP.** The daemon can serve the standard MCP Streamable HTTP transport at `/mcp`, so a client in a container or on another machine can connect without spawning the stdio server. It is off by default: set `SCRYBE_DAEMON_MCP_HTTP=1` (or `true`). Requests are stateless. Every tool available over stdio is exposed and there is no authentication, so put an authenticating reverse proxy in front of anything beyond the local machine. See [mcp-reference.md](docs/mcp-reference.md#mcp-over-http).
-- `SCRYBE_DAEMON_ALLOWED_HOSTS` lets a reverse proxy that forwards its own hostname reach the daemon.
-
-### Security
-
-- The daemon now refuses requests addressed to unexpected host names, any non-GET request from a web page, and any request whose answer a web page could read. Allowed host names are `localhost`, `127.0.0.1` and anything in `SCRYBE_DAEMON_ALLOWED_HOSTS`. Everything else gets `403`. Upgrading is recommended.
-
 ---
 
 ## Older releases
 
-For releases v0.51.1 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
+For releases v0.52.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
 
 ---
 
-[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.54.1...HEAD
+[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.54.2...HEAD
+[0.54.2]: https://github.com/siaarzh/scrybe/compare/v0.54.1...v0.54.2
 [0.54.1]: https://github.com/siaarzh/scrybe/compare/v0.54.0...v0.54.1
 [0.54.0]: https://github.com/siaarzh/scrybe/compare/v0.53.2...v0.54.0
 [0.53.2]: https://github.com/siaarzh/scrybe/compare/v0.53.1...v0.53.2
 [0.53.1]: https://github.com/siaarzh/scrybe/compare/v0.53.0...v0.53.1
 [0.53.0]: https://github.com/siaarzh/scrybe/compare/v0.52.0...v0.53.0
-[0.52.0]: https://github.com/siaarzh/scrybe/compare/v0.51.1...v0.52.0
