@@ -371,17 +371,22 @@ impl Run<'_> {
     }
 }
 
-/// A checkout writes the files before it moves HEAD, holding `index.lock` meanwhile.
+/// A checkout writes the files before it moves HEAD, holding `index.lock` meanwhile. A lock over a minute
+/// old (a crashed git, a commit waiting on its editor) doesn't count.
 fn git_busy(root: &Path) -> bool {
-    crate::watch::resolve_git_dir(root).is_some_and(|g| g.join("index.lock").exists())
+    crate::watch::resolve_git_dir(root)
+        .and_then(|g| std::fs::metadata(g.join("index.lock")).ok())
+        .is_some_and(|m| m.modified().ok().and_then(|t| t.elapsed().ok()).map_or(true, |age| age < std::time::Duration::from_secs(60)))
 }
 
-/// Lets a checkout or merge under way finish, so HEAD names the files on disk. Gives up after 10 s on a stale lock.
-async fn wait_for_git(root: &Path) {
+/// Lets a checkout or merge under way finish, so HEAD names the files on disk. Waits 10 s at most.
+async fn wait_for_git(root: &Path, options: &Options) -> Result<()> {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while git_busy(root) && std::time::Instant::now() < end {
+        check_cancel(options)?;
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    Ok(())
 }
 
 /// How often a run labelled with HEAD rescans because HEAD moved under its scan.
@@ -407,7 +412,7 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
     let max_chars = embedding.char_cap();
     let head_labelled = options.branch.is_none();
     if head_labelled {
-        wait_for_git(&root).await;
+        wait_for_git(&root, options).await?;
     }
     let branch = options.branch.clone().unwrap_or_else(|| branches::resolve_branch(source));
     let git_ref = options.content_ref.clone().unwrap_or_else(|| branch.clone());
@@ -481,7 +486,10 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
     }
     scan_phase.end(Outcome::Ok);
     // Nothing is written yet: a scan that may have read another branch's files starts again.
-    if head_labelled && !non_head && attempt < MAX_RESCANS && (git_busy(&root) || branches::resolve_branch(source) != branch) {
+    if head_labelled && branches::resolve_branch(source) != branch {
+        if attempt >= MAX_RESCANS {
+            bail!("HEAD kept moving to other branches while '{branch}' was being scanned; nothing was written, the next run indexes it");
+        }
         drop(writer);
         return Box::pin(index_source_attempt(store, project_id, source_id, mode, options, attempt + 1)).await;
     }
@@ -582,6 +590,15 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
                 Content::Text(text) => text,
                 Content::File(abs) => {
                     let Ok(bytes) = std::fs::read(&abs) else { continue };
+                    let read = sha256_hex(&bytes);
+                    if run.source_hash.get(&rel) != Some(&read) {
+                        // Changed since the scan. Off this branch now: stop, and the next run picks up the rest.
+                        if head_labelled && (git_busy(&root) || branches::resolve_branch(source) != branch) {
+                            bail!("HEAD moved off '{branch}' while it was being indexed; what was written is kept, the next run indexes the rest");
+                        }
+                        // The stored hash is that of what was embedded, so a later run compares against the right thing.
+                        run.source_hash.insert(rel.clone(), read);
+                    }
                     String::from_utf8_lossy(&bytes).into_owned()
                 }
             };
@@ -720,6 +737,9 @@ mod tests {
         std::fs::write(worktree_git.join("index.lock"), "").unwrap();
         assert!(git_busy(&tree));
         assert!(!git_busy(&dir.join("not-a-repo")));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(repo.join(".git/index.lock")).unwrap().set_modified(old).unwrap();
+        assert!(!git_busy(&repo), "a lock left for minutes isn't a checkout under way");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
