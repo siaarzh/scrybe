@@ -318,7 +318,7 @@ fn pump_files(ctx: &Ctx, project: &str, root: &Path, rules: &IgnoreRules, w: &mu
 }
 
 /// The real .git directory: a plain folder, a symlink, or a worktree's `gitdir:` file.
-fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     let git = root.join(".git");
     let meta = std::fs::symlink_metadata(&git).ok()?;
     if meta.is_dir() {

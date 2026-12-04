@@ -371,7 +371,27 @@ impl Run<'_> {
     }
 }
 
+/// A checkout writes the files before it moves HEAD, holding `index.lock` meanwhile.
+fn git_busy(root: &Path) -> bool {
+    crate::watch::resolve_git_dir(root).is_some_and(|g| g.join("index.lock").exists())
+}
+
+/// Lets a checkout or merge under way finish, so HEAD names the files on disk. Gives up after 10 s on a stale lock.
+async fn wait_for_git(root: &Path) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while git_busy(root) && std::time::Instant::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// How often a run labelled with HEAD rescans because HEAD moved under its scan.
+const MAX_RESCANS: u32 = 3;
+
 pub async fn index_source(store: &Store, project_id: &str, source_id: &str, mode: Mode, options: &Options) -> Result<Value> {
+    index_source_attempt(store, project_id, source_id, mode, options, 0).await
+}
+
+async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, mode: Mode, options: &Options, attempt: u32) -> Result<Value> {
     refuse_live_data_dir()?;
     let project = registry::get_project(project_id).with_context(|| format!("Project '{project_id}' not found"))?;
     let source: &Source = project.sources.iter().find(|s| s.source_id == source_id).with_context(|| format!("Source '{source_id}' not found in project '{project_id}'"))?;
@@ -385,6 +405,10 @@ pub async fn index_source(store: &Store, project_id: &str, source_id: &str, mode
     let table = registry::assign_table(project_id, source, &embedding)?;
     let root = PathBuf::from(source.root_path().context("code source without root_path")?);
     let max_chars = embedding.char_cap();
+    let head_labelled = options.branch.is_none();
+    if head_labelled {
+        wait_for_git(&root).await;
+    }
     let branch = options.branch.clone().unwrap_or_else(|| branches::resolve_branch(source));
     let git_ref = options.content_ref.clone().unwrap_or_else(|| branch.clone());
     let sizes = Sizes::from_env();
@@ -456,6 +480,11 @@ pub async fn index_source(store: &Store, project_id: &str, source_id: &str, mode
         scan_phase.set_work(json!({ "scan_kind": "working-tree", "sources_found": current.len(), "cursor_used": cursor_used }));
     }
     scan_phase.end(Outcome::Ok);
+    // Nothing is written yet: a scan that may have read another branch's files starts again.
+    if head_labelled && !non_head && attempt < MAX_RESCANS && (git_busy(&root) || branches::resolve_branch(source) != branch) {
+        drop(writer);
+        return Box::pin(index_source_attempt(store, project_id, source_id, mode, options, attempt + 1)).await;
+    }
 
     let mut diff_phase = Phase::begin(&ctx, "diff");
     for n in 0..=current.len() {
@@ -675,5 +704,22 @@ mod tests {
     fn branch_slug_matches_hash_file_names() {
         assert_eq!(slug("feat/x"), "feat__x");
         assert_eq!(slug("*"), "_all_");
+    }
+
+    #[test]
+    fn a_checkout_under_way_is_seen_in_a_repo_and_in_a_worktree() {
+        let dir = std::env::temp_dir().join(format!("scrybe-gitbusy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, tree, worktree_git) = (dir.join("repo"), dir.join("tree"), dir.join("repo/.git/worktrees/tree"));
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", worktree_git.display())).unwrap();
+        assert!(!git_busy(&repo) && !git_busy(&tree));
+        std::fs::write(repo.join(".git/index.lock"), "").unwrap();
+        assert!(git_busy(&repo) && !git_busy(&tree), "each checkout has its own lock");
+        std::fs::write(worktree_git.join("index.lock"), "").unwrap();
+        assert!(git_busy(&tree));
+        assert!(!git_busy(&dir.join("not-a-repo")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
