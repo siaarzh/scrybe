@@ -1597,6 +1597,14 @@ describe("the status command", () => {
   const lines = (r) => r.stdout.split("\n").slice(0, -1).filter((l) => !l.startsWith("Mode "));
   const SOURCE_KEYS = ["sourceId", "chunks", "lastIndexed", "sizeBytes", "versionCount", "flags", "healthFlag"];
 
+  test("a fresh data dir is stamped current after its first commands", () => {
+    // Without the stamp, the other build reads the dir as pre-branch and deletes its hashes and tags.
+    const ids = ["compact-tables-v0.23.2", "rename-env-vars-v0.29.0", "add-rerank-key-v0.29.1", "cleanup-zombie-jobs-v0.29.3", "init-config-v0.32.0", "add-e5-prompt-template-v0.37.0", "add-e5-max-input-tokens-v0.37.0", "reconcile-interrupted-jobs-v0.38.0", "upgrade-voyage-text-default-v0.36.0", "knowledge-metadata-columns-v0.41.0", "relabel-origin-branches-v0.43.0"];
+    const text = readFileSync(join(w.data, "schema.json"), "utf8");
+    assert.equal(text, JSON.stringify({ version: 4, migrations_applied: ids, last_written_by: "0.23.2" }, null, 2));
+    assert.ok(readdirSync(join(w.data, "hashes")).length > 0, "the index survived");
+  });
+
   test("--json without a server has the versioned shape", async () => {
     const r = await w.cli("status", "--json");
     assert.equal(r.status, 0, r.stderr);

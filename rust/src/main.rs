@@ -33,6 +33,7 @@ mod registry;
 mod reindex;
 mod rerank;
 mod scan;
+mod schema;
 mod search;
 mod serve;
 mod source_add;
@@ -293,6 +294,8 @@ pub(crate) fn leave_on_signal() {
 }
 
 async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
+    // Before anything writes state, so the TypeScript build reads a fresh dir as current.
+    schema::ensure_starter(&config::data_dir());
     let store = Store::new(config::Settings::from_env());
     let Some(cli) = cli else {
         eprintln!("[scrybe] in-process MCP mode is deprecated, will be removed in v0.34.0. See `scrybe daemon install`.");
