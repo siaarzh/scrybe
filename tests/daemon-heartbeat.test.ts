@@ -33,11 +33,7 @@ afterEach(() => {
   activeDataDirs.length = 0;
 });
 
-async function startDaemonWithTimers(
-  dataDir: string,
-  extraEnv: Record<string, string> = {}
-): Promise<{ child: ReturnType<typeof spawn>; port: number; pidfilePath: string }> {
-  const pidfilePath = join(dataDir, "daemon.pid");
+function spawnDaemon(dataDir: string, extraEnv: Record<string, string>) {
   const env = {
     ...process.env,
     SCRYBE_DATA_DIR: dataDir,
@@ -47,11 +43,19 @@ async function startDaemonWithTimers(
     ...extraEnv,
   } as Record<string, string>;
 
-  const child = spawn(NODE, [ENTRY, "daemon", "start"], {
+  return spawn(NODE, [ENTRY, "daemon", "start"], {
     env,
     stdio: "ignore",
     detached: false,
   });
+}
+
+async function startDaemonWithTimers(
+  dataDir: string,
+  extraEnv: Record<string, string> = {}
+): Promise<{ child: ReturnType<typeof spawn>; port: number; pidfilePath: string }> {
+  const pidfilePath = join(dataDir, "daemon.pid");
+  const child = spawnDaemon(dataDir, extraEnv);
 
   await waitFor(() => {
     if (!existsSync(pidfilePath)) return false;
@@ -156,16 +160,19 @@ describe("daemon heartbeat endpoints", () => {
     const dataDir = makeDataDir();
     activeDataDirs.push(dataDir);
 
-    const { child, pidfilePath } = await startDaemonWithTimers(dataDir, {
+    // The pidfile only lives ~200 ms here, so wait for the exit instead of polling for it.
+    const child = spawnDaemon(dataDir, {
       SCRYBE_DAEMON_NO_CLIENT_TIMEOUT_MS: "200",
       SCRYBE_DAEMON_IDLE_GRACE_MS: "60000",
     });
 
     try {
-      await waitFor(() => !existsSync(pidfilePath), 3000);
-      expect(existsSync(pidfilePath)).toBe(false);
+      await waitFor(() => child.exitCode !== null, 10000);
+      expect(child.exitCode).toBe(0);
+      expect(readFileSync(join(dataDir, "logs", "daemon.log"), "utf8")).toContain("(no-client-ever)");
+      expect(existsSync(join(dataDir, "daemon.pid"))).toBe(false);
     } finally {
-      if (!child.killed) child.kill();
+      if (child.exitCode === null) child.kill();
     }
   });
 
