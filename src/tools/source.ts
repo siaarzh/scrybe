@@ -10,6 +10,7 @@ import {
 } from "../registry.js";
 import { validateGitlabToken } from "../plugins/gitlab-issues.js";
 import { validateGithubToken } from "../plugins/github-issues.js";
+import { validateForgejoToken } from "../plugins/forgejo-issues.js";
 import { submitSourceJob } from "../jobs.js";
 import { ensureRunning, DaemonClient, daemonWriteUnavailableError } from "../daemon/client.js";
 import { config, dotEnvKeys, ENV_REF_RE, isDaemonProcess } from "../config.js";
@@ -133,6 +134,8 @@ async function validateToken(sc: SourceConfig): Promise<void> {
   const c = sc as Extract<SourceConfig, { type: "ticket" }>;
   if (c.provider === "github") {
     await validateGithubToken(sc);
+  } else if (c.provider === "forgejo") {
+    await validateForgejoToken(sc);
   } else {
     // Default: gitlab (covers unset provider for back-compat)
     await validateGitlabToken(sc);
@@ -147,9 +150,9 @@ function applySourceAddOptions(cmd: Command): Command {
     .option("--root <path>", "Absolute path to repo root (required for type=code)")
     .option("--languages <langs>", "Comma-separated language hints (for type=code)", "")
     // Generic ticket fields (new)
-    .option("--provider <provider>", "Ticket provider: gitlab | github (default: gitlab)")
-    .option("--url <url>", "Provider base URL (required for GitLab; optional for GitHub — defaults to https://api.github.com)")
-    .option("--project <id>", "Provider-scoped project identifier: GitLab numeric id or path; GitHub owner/repo")
+    .option("--provider <provider>", "Ticket provider: gitlab | github | forgejo (default: gitlab)")
+    .option("--url <url>", "Provider base URL (required for GitLab and Forgejo; optional for GitHub — defaults to https://api.github.com)")
+    .option("--project <id>", "Provider-scoped project identifier: GitLab numeric id or path; GitHub or Forgejo owner/repo")
     .option("--token <token>", "Personal access token (literal or ${VAR} form)")
     // Deprecated aliases
     .option("--gitlab-url <url>", "[deprecated: use --url] GitLab instance base URL")
@@ -159,7 +162,8 @@ function applySourceAddOptions(cmd: Command): Command {
       "after",
       "\nExamples:\n  scrybe source add -P myrepo -S code --type code --root /path/to/repo --languages ts,vue" +
       "\n  scrybe source add -P myrepo -S tickets --type ticket --provider gitlab --url https://gitlab.example.com --project 42 --token $TOKEN" +
-      "\n  scrybe source add -P myrepo -S gh-issues --type ticket --provider github --project owner/repo --token '${SCRYBE_GITHUB_TOKEN}'"
+      "\n  scrybe source add -P myrepo -S gh-issues --type ticket --provider github --project owner/repo --token '${SCRYBE_GITHUB_TOKEN}'" +
+      "\n  scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo --url https://git.example.com --project owner/repo --token '${SCRYBE_FORGEJO_TOKEN}'"
     );
 }
 
@@ -243,7 +247,7 @@ export const addSourceTool: Tool<
   spec: {
     name: "add_source",
     cliName: "source add",
-    description: "Add an indexable source to a project (code repo, GitLab/GitHub issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.",
+    description: "Add an indexable source to a project (code repo, GitLab/GitHub/Forgejo issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.",
     inputSchema: {
       type: "object",
       properties: {
@@ -253,9 +257,9 @@ export const addSourceTool: Tool<
         root_path: { type: "string", description: "Absolute path to repo root (required for type=code)" },
         languages: { type: "array", items: { type: "string" }, description: "Language hints for code source" },
         // Generic ticket fields (new)
-        provider: { type: "string", enum: ["gitlab", "github"], description: "Ticket provider (default: gitlab)" },
-        url: { type: "string", description: "Provider base URL. Required for GitLab; optional for GitHub (defaults to https://api.github.com)" },
-        project: { type: "string", description: "Provider-scoped project identifier: GitLab numeric id or path; GitHub owner/repo" },
+        provider: { type: "string", enum: ["gitlab", "github", "forgejo"], description: "Ticket provider (default: gitlab)" },
+        url: { type: "string", description: "Provider base URL. Required for GitLab and Forgejo (the instance root); optional for GitHub (defaults to https://api.github.com)" },
+        project: { type: "string", description: "Provider-scoped project identifier: GitLab numeric id or path; GitHub or Forgejo owner/repo" },
         token: { type: "string", description: "Personal access token (literal or ${VAR} form)" },
         // Deprecated aliases
         gitlab_url: { type: "string", description: "[deprecated: use url] GitLab instance base URL" },

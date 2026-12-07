@@ -434,9 +434,9 @@ Add an indexable source to a project. Embedding configuration is set globally vi
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--provider <provider>` | | `gitlab` (default) or `github` |
-| `--url <url>` | depends | API instance URL. Required for GitLab; optional for GitHub (default: `https://api.github.com`). |
-| `--project <id>` | ✓ | Provider identifier: GitLab numeric ID or path; GitHub `owner/repo` |
+| `--provider <provider>` | | `gitlab` (default), `github` or `forgejo` (Forgejo and Gitea) |
+| `--url <url>` | depends | API instance URL. Required for GitLab and Forgejo (the instance root, e.g. `https://git.example.com`); optional for GitHub (default: `https://api.github.com`). |
+| `--project <id>` | ✓ | Provider identifier: GitLab numeric ID or path; GitHub or Forgejo `owner/repo` |
 | `--token <token>` | ✓ | Personal access token (literal or `${VAR}` for env-referenced). Validated before saving. |
 
 **For `--type ticket` (deprecated GitLab aliases — still work with a warning):**
@@ -452,6 +452,7 @@ Add an indexable source to a project. Embedding configuration is set globally vi
 Tokens can be passed as a literal string or referenced from an environment variable using `${VAR}` syntax. The variable is resolved at fetch/validate time, not at configuration time. Recommended env var names:
 - GitLab: `SCRYBE_GITLAB_TOKEN`
 - GitHub: `SCRYBE_GITHUB_TOKEN`
+- Forgejo / Gitea: `SCRYBE_FORGEJO_TOKEN` (needs the `read:issue` and `read:repository` scopes)
 
 ```bash
 # Code source
@@ -472,6 +473,14 @@ scrybe source add --project-id myrepo --source-id github-issues \
   --provider github \
   --project owner/repo \
   --token '${SCRYBE_GITHUB_TOKEN}'
+
+# Forgejo or Gitea issues source
+scrybe source add --project-id myrepo --source-id forgejo-issues \
+  --type ticket \
+  --provider forgejo \
+  --url https://git.example.com \
+  --project owner/repo \
+  --token '${SCRYBE_FORGEJO_TOKEN}'
 
 # GitLab with literal token (deprecated style; warns once at daemon start)
 scrybe source add --project-id myrepo --source-id gitlab-issues \

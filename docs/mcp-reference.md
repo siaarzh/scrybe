@@ -283,9 +283,9 @@ Add an indexable source to a project and automatically enqueue an initial reinde
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `provider` | string | | `"gitlab"` (default) or `"github"` |
-| `url` | string | depends | API instance URL. Required for GitLab; optional for GitHub (default: `https://api.github.com`). |
-| `project` | string | ✓ | Provider identifier: GitLab numeric ID or path; GitHub `owner/repo` |
+| `provider` | string | | `"gitlab"` (default), `"github"` or `"forgejo"` (Forgejo and Gitea) |
+| `url` | string | depends | API instance URL. Required for GitLab and Forgejo (the instance root, e.g. `https://git.example.com`); optional for GitHub (default: `https://api.github.com`). |
+| `project` | string | ✓ | Provider identifier: GitLab numeric ID or path; GitHub or Forgejo `owner/repo` |
 | `token` | string | ✓ | Personal access token (literal or `${VAR}` for env-referenced). Validated before saving. |
 
 **For `source_type: "ticket"` (deprecated GitLab aliases — still accepted):**
@@ -301,6 +301,7 @@ Add an indexable source to a project and automatically enqueue an initial reinde
 Tokens can be passed as a literal string or referenced from an environment variable using `${VAR}` syntax. The variable is resolved at fetch/validate time, not at configuration time. Recommended env var names:
 - GitLab: `SCRYBE_GITLAB_TOKEN`
 - GitHub: `SCRYBE_GITHUB_TOKEN`
+- Forgejo / Gitea: `SCRYBE_FORGEJO_TOKEN` (needs the `read:issue` and `read:repository` scopes)
 
 **Returns:** `{ ok: true, project_id, source_id, job_id, status: "queued"|"running"|"started", queue_position?, duplicate_of_pending? }`
 
