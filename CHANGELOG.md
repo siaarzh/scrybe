@@ -7,6 +7,10 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ## [Unreleased]
 
+---
+
+## [0.55.0] — 2026-12-07
+
 ### Added
 
 - Forgejo and Gitea issues can be indexed as a ticket source: `--provider forgejo` with the instance URL and `owner/repo`. Issues, comments, labels, milestone and assignees are indexed, and later runs fetch only what changed.
@@ -64,33 +68,16 @@ Re-release of 0.54.1, which never reached npm: that publish failed and no packag
 
 ---
 
-## [0.53.0] — 2026-09-30
-
-### Added
-
-- Custom embedding presets accept `encoding_format: "float"`, for OpenAI-compatible servers that return plain number arrays instead of base64. It's `--encoding-format float` when creating a preset from the CLI, and an encoding field on the MCP setup tools. Custom setup now probes the dimensions and float output itself, so you don't have to guess them.
-
-### Fixed
-
-- A search across several sources that share an embedding setup now embeds the query once, not once per source.
-- `status` and `doctor` report the embedding preset each project is actually assigned. A missing credential variable no longer hides the model details, and it's reported separately from a malformed configuration.
-- Provider validation requests the same encoding the runtime uses. A bad float reply now reports an encoding error instead of suggesting the wrong dimensions. Migrating a legacy custom endpoint selects float output.
-- Adding a preset under a name that already exists is rejected, instead of silently dropping that preset's hand-written settings.
-
----
-
----
-
 ## Older releases
 
-For releases v0.52.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
+For releases v0.53.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
 
 ---
 
-[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.54.2...HEAD
+[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/siaarzh/scrybe/compare/v0.54.2...v0.55.0
 [0.54.2]: https://github.com/siaarzh/scrybe/compare/v0.54.1...v0.54.2
 [0.54.1]: https://github.com/siaarzh/scrybe/compare/v0.54.0...v0.54.1
 [0.54.0]: https://github.com/siaarzh/scrybe/compare/v0.53.2...v0.54.0
 [0.53.2]: https://github.com/siaarzh/scrybe/compare/v0.53.1...v0.53.2
 [0.53.1]: https://github.com/siaarzh/scrybe/compare/v0.53.0...v0.53.1
-[0.53.0]: https://github.com/siaarzh/scrybe/compare/v0.52.0...v0.53.0
