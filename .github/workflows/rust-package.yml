@@ -2,7 +2,9 @@ name: Rust package
 
 # Builds the release binaries for each system, packs them, and proves the packed copy runs on its own:
 # unpacked into an empty folder, it downloads the local model, indexes a small repo and answers a search,
-# then passes the contract suite. Uploads the archives to the run only. Nothing is released or published.
+# then passes the contract suite. Linux is built and smoke-tested on Ubuntu 22.04 so it runs on that and
+# anything newer. Intel Macs load an official onnxruntime library shipped beside the binary, because no
+# prebuilt static one exists for them. Uploads the archives to the run only. Nothing is released or published.
 
 on:
   push:
@@ -16,6 +18,14 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PROTOC_VERSION: "29.3"
+  PROTOC_SHA256: "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a"
+  ORT_MAC_X64: "onnxruntime-osx-x86_64-1.23.2"
+  ORT_MAC_X64_SHA256: "d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6"
+  # The newest glibc the Linux binary may need: Ubuntu 22.04's. Debian 12 has 2.36.
+  GLIBC_FLOOR: "2.35"
+
 jobs:
   package:
     strategy:
@@ -23,12 +33,17 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x64
+            container: ubuntu:22.04
           - os: windows-latest
             name: windows-x64
           - os: macos-latest
             name: macos-arm64
+          - os: macos-15-intel
+            name: macos-x64
+            features: scrybe-rs/ort-dynamic
       fail-fast: false
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     timeout-minutes: 180
 
     env:
@@ -42,6 +57,21 @@ jobs:
         working-directory: rust
 
     steps:
+      - name: Prepare the Ubuntu 22.04 container
+        if: matrix.container != ''
+        working-directory: .
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git unzip xz-utils cmake clang libssl-dev binutils python3
+          git config --global --add safe.directory '*'
+          curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          unzip -q /tmp/protoc.zip -d /opt/protoc
+          echo "/opt/protoc/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
@@ -54,7 +84,7 @@ jobs:
           rustup default stable
 
       - name: Install protoc (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.container == ''
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install protoc (macOS)
@@ -71,12 +101,21 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: rust-${{ matrix.name }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            rust-${{ runner.os }}-
+            rust-${{ matrix.name }}-
 
       - name: Build release binaries
-        run: cargo build --locked --release --workspace --bins
+        run: cargo build --locked --release --workspace --bins ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+
+      - name: Fetch the onnxruntime library (Intel Mac)
+        if: matrix.name == 'macos-x64'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/${ORT_MAC_X64}.tgz"
+          echo "${ORT_MAC_X64_SHA256}  $RUNNER_TEMP/ort.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/ort.tgz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/${ORT_MAC_X64}/lib/libonnxruntime.1.23.2.dylib" target/release/libonnxruntime.dylib
+          cp "$RUNNER_TEMP/${ORT_MAC_X64}/LICENSE" target/release/onnxruntime-LICENSE.txt
 
       - name: Pack
         run: |
@@ -100,11 +139,20 @@ jobs:
             ls -l dist/*.tar.gz dist/*.zip 2>/dev/null || true
             case "$RUNNER_OS" in
               Linux) ldd "dist/$PKG/scrybe-rs"; echo "newest glibc symbol: $(objdump -T "dist/$PKG/scrybe-rs" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)" ;;
-              macOS) otool -L "dist/$PKG/scrybe-rs"; echo "minimum macOS: $(otool -l "dist/$PKG/scrybe-rs" | grep -A3 LC_BUILD_VERSION | grep minos || true)" ;;
+              macOS) otool -L "dist/$PKG/scrybe-rs"; echo "minimum macOS: $(otool -l "dist/$PKG/scrybe-rs" | grep -A3 LC_BUILD_VERSION | grep minos || true)"; file "dist/$PKG/scrybe-rs" ;;
               Windows) ldd "dist/$PKG/scrybe-rs.exe" || true ;;
             esac
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the glibc floor (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for b in scrybe-rs scrybe-relay; do
+            NEWEST="$(objdump -T "dist/$PKG/$b" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+            echo "$b needs glibc $NEWEST (floor $GLIBC_FLOOR)"
+            [ "$(printf '%s\n%s\n' "$NEWEST" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] || { echo "$b needs a newer glibc than $GLIBC_FLOOR"; exit 1; }
+          done
 
       - name: Unpack into an empty folder
         run: |
@@ -133,6 +181,7 @@ jobs:
           # The starter config today's build writes on first run; this build doesn't write it yet.
           P='{"provider":"local","model":"Xenova/multilingual-e5-small","prompt_template":{"query":"query: ","passage":"passage: "},"max_input_tokens":512}'
           echo "{\"schema_version\":1,\"embedding_presets\":{\"local-default-code\":$P,\"local-default-text\":$P},\"assignments\":{\"code_preset\":\"local-default-code\",\"text_preset\":\"local-default-text\"}}" > "$SCRYBE_DATA_DIR/config.json"
+          unset ORT_DYLIB_PATH
           "$B/scrybe-rs$EXT" --version
           "$B/scrybe-rs$EXT" project add --id smoke
           "$B/scrybe-rs$EXT" source add -P smoke -S primary --type code --root "$ROOT"
@@ -142,6 +191,8 @@ jobs:
           find "$SCRYBE_DATA_DIR/models" -type f | sort
 
       - name: Contract suite against the unpacked copy
+        # A container counts as one to the build, which then starts no server of its own; Linux runs it in the next job.
+        if: matrix.container == ''
         run: |
           export SCRYBE_CONTRACT_BUILD=rust
           export SCRYBE_CONTRACT_SERVER="[\"$B/scrybe-rs$EXT\",\"serve\"]"
@@ -157,3 +208,143 @@ jobs:
             rust/dist/*.zip
           retention-days: 7
           if-no-files-found: error
+
+  linux-contract:
+    # The Ubuntu 22.04 build, unpacked on a current runner, against the whole contract suite.
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: scrybe-rs-linux-x64
+          path: ${{ runner.temp }}/artifact
+
+      - name: Contract suite against the Ubuntu 22.04 build
+        run: |
+          tar -xzf "$RUNNER_TEMP/artifact/scrybe-rs-linux-x64.tar.gz" -C "$RUNNER_TEMP"
+          B="$RUNNER_TEMP/scrybe-rs-linux-x64"
+          export SCRYBE_CONTRACT_BUILD=rust
+          export SCRYBE_CONTRACT_SERVER="[\"$B/scrybe-rs\",\"serve\"]"
+          export SCRYBE_CONTRACT_CLI="[\"$B/scrybe-rs\"]"
+          export SCRYBE_CONTRACT_RELAY="[\"$B/scrybe-relay\"]"
+          node --test --test-reporter=spec contract/contract.test.mjs
+
+  npm-packages:
+    # The npm packages: `scrybe-cli` with its launcher, and one package per platform from the archives above.
+    # Packed and uploaded to the run only. Nothing is published.
+    needs: package
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: scrybe-rs-*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+
+      - name: Assemble and pack
+        run: |
+          A="$RUNNER_TEMP/archives"; U="$RUNNER_TEMP/unpacked"; mkdir -p "$U"
+          ls -l "$A"
+          VERSION="$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/src/config.rs)"
+          BUILDS=()
+          for pair in linux-x64:linux-x64 macos-arm64:darwin-arm64 macos-x64:darwin-x64 windows-x64:win32-x64; do
+            name="${pair%%:*}"; platform="${pair##*:}"
+            if [ -f "$A/scrybe-rs-$name.tar.gz" ]; then tar -xzf "$A/scrybe-rs-$name.tar.gz" -C "$U";
+            elif [ -f "$A/scrybe-rs-$name.zip" ]; then unzip -q "$A/scrybe-rs-$name.zip" -d "$U";
+            else echo "no archive for $name: its package is left out"; continue; fi
+            BUILDS+=("$platform=$U/scrybe-rs-$name")
+          done
+          node rust/npm/assemble.mjs --version "$VERSION" --out "$RUNNER_TEMP/npm" --license LICENSE "${BUILDS[@]}"
+          mkdir -p npm-tarballs
+          for d in "$RUNNER_TEMP"/npm/*/; do (cd "$d" && npm pack --silent --pack-destination "$GITHUB_WORKSPACE/npm-tarballs"); done
+          { echo "### npm packages ($VERSION)"; echo '```'; ls -l npm-tarballs; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarballs
+          path: npm-tarballs/*.tgz
+          retention-days: 7
+          if-no-files-found: error
+
+  npm-install:
+    # Installs `scrybe-cli` from the tarballs, offline, on each system, and runs the command it puts on the path.
+    needs: npm-packages
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04-container
+            runner: ubuntu-latest
+            container: ubuntu:22.04
+            platform: linux-x64
+          - os: windows-latest
+            runner: windows-latest
+            platform: win32-x64
+          - os: macos-latest
+            runner: macos-latest
+            platform: darwin-arm64
+          - os: macos-15-intel
+            runner: macos-15-intel
+            platform: darwin-x64
+      fail-fast: false
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/tarballs
+
+      - name: Install offline and run
+        working-directory: ${{ runner.temp }}
+        run: |
+          T="$RUNNER_TEMP"; [ "$RUNNER_OS" = "Windows" ] && T="$(cygpath -m "$T")"
+          ROOT="$(ls "$T"/tarballs/scrybe-cli-[0-9]*.tgz)"
+          NATIVE="$(ls "$T"/tarballs/scrybe-cli-${{ matrix.platform }}-*.tgz 2>/dev/null || true)"
+          [ -n "$NATIVE" ] || { echo "no package was built for ${{ matrix.platform }}"; exit 1; }
+          mkdir -p try && cd try
+          npm init -y > /dev/null
+          npm install --offline --no-audit --no-fund "$NATIVE" "$ROOT"
+          ls node_modules
+          export SCRYBE_DATA_DIR="$T/npm-data" SCRYBE_NO_AUTO_DAEMON=1
+          mkdir -p "$SCRYBE_DATA_DIR"
+          WANT="$(node -p "require('./node_modules/scrybe-cli/package.json').version")"
+          GOT="$(npx --no-install scrybe --version)"
+          echo "scrybe --version: $GOT"
+          [ "$GOT" = "$WANT" ] || { echo "expected $WANT"; exit 1; }
+          npx --no-install scrybe project add --id npm-check
+          npx --no-install scrybe project list | grep -q npm-check
+          set +e
+          npx --no-install scrybe project remove no-such-project
+          CODE=$?
+          set -e
+          [ "$CODE" = 1 ] || { echo "a failing command exited $CODE through the launcher, expected 1"; exit 1; }

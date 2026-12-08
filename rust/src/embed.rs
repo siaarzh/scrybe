@@ -68,8 +68,26 @@ pub(crate) fn ort_env() -> Result<&'static ort::environment::Environment> {
     if let Some(env) = ENV.get() {
         return Ok(env);
     }
-    let env = ort::init().build().map_err(|e| anyhow!("onnx: {e}"))?;
+    let env = ort_builder()?.build().map_err(|e| anyhow!("onnx: {e}"))?;
     Ok(ENV.get_or_init(|| env))
+}
+
+#[cfg(not(feature = "ort-dynamic"))]
+fn ort_builder() -> Result<ort::environment::EnvironmentBuilder> {
+    Ok(ort::init())
+}
+
+/// A build that loads onnxruntime at run time takes `ORT_DYLIB_PATH`, or else the library shipped beside the executable.
+#[cfg(feature = "ort-dynamic")]
+fn ort_builder() -> Result<ort::environment::EnvironmentBuilder> {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return Ok(ort::init());
+    }
+    let name = if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(name))).filter(|p| p.is_file());
+    // The bare name leaves the search to the system; either way a missing library is an error, not a panic.
+    let path = beside.unwrap_or_else(|| std::path::PathBuf::from(name));
+    ort::init_from(&path).map_err(|e| anyhow!("onnx: loading {}: {e}. Set ORT_DYLIB_PATH or put {name} beside the executable", path.display()))
 }
 
 /// The token `tokenizer_config.json` names for padding, or failing that for the end of a text.
