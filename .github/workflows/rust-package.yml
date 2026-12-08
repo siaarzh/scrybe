@@ -3,8 +3,8 @@ name: Rust package
 # Builds the release binaries for each system, packs them, and proves the packed copy runs on its own:
 # unpacked into an empty folder, it downloads the local model, indexes a small repo and answers a search,
 # then passes the contract suite. Linux is built and smoke-tested on Ubuntu 22.04 so it runs on that and
-# anything newer. Intel Macs load an official onnxruntime library shipped beside the binary, because no
-# prebuilt static one exists for them. Uploads the archives to the run only. Nothing is released or published.
+# anything newer. Linux and Intel Macs load Microsoft's official onnxruntime library shipped beside the
+# binary: the prebuilt static one needs a newer glibc than 22.04 has, and none exists for Intel Macs. Uploads the archives to the run only. Nothing is released or published.
 
 on:
   push:
@@ -21,8 +21,6 @@ permissions:
 env:
   PROTOC_VERSION: "29.3"
   PROTOC_SHA256: "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a"
-  ORT_MAC_X64: "onnxruntime-osx-x86_64-1.23.2"
-  ORT_MAC_X64_SHA256: "d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6"
   # The newest glibc the Linux binary may need: Ubuntu 22.04's. Debian 12 has 2.36.
   GLIBC_FLOOR: "2.35"
 
@@ -34,6 +32,12 @@ jobs:
           - os: ubuntu-latest
             name: linux-x64
             container: ubuntu:22.04
+            features: scrybe-rs/ort-dynamic
+            ort: onnxruntime-linux-x64-1.31.0
+            ort_version: "1.31.0"
+            ort_sha256: cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+            ort_lib: libonnxruntime.so.1.31.0
+            ort_as: libonnxruntime.so
           - os: windows-latest
             name: windows-x64
           - os: macos-latest
@@ -41,6 +45,12 @@ jobs:
           - os: macos-15-intel
             name: macos-x64
             features: scrybe-rs/ort-dynamic
+            # Microsoft's last Intel Mac build.
+            ort: onnxruntime-osx-x86_64-1.23.2
+            ort_version: "1.23.2"
+            ort_sha256: d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6
+            ort_lib: libonnxruntime.1.23.2.dylib
+            ort_as: libonnxruntime.dylib
       fail-fast: false
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
@@ -108,14 +118,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --locked --release --workspace --bins ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
 
-      - name: Fetch the onnxruntime library (Intel Mac)
-        if: matrix.name == 'macos-x64'
+      - name: Fetch the official onnxruntime library
+        if: matrix.ort != ''
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/${ORT_MAC_X64}.tgz"
-          echo "${ORT_MAC_X64_SHA256}  $RUNNER_TEMP/ort.tgz" | shasum -a 256 -c -
+          curl -fsSL -o "$RUNNER_TEMP/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v${{ matrix.ort_version }}/${{ matrix.ort }}.tgz"
+          if command -v sha256sum > /dev/null; then echo "${{ matrix.ort_sha256 }}  $RUNNER_TEMP/ort.tgz" | sha256sum -c -; else echo "${{ matrix.ort_sha256 }}  $RUNNER_TEMP/ort.tgz" | shasum -a 256 -c -; fi
           tar -xzf "$RUNNER_TEMP/ort.tgz" -C "$RUNNER_TEMP"
-          cp "$RUNNER_TEMP/${ORT_MAC_X64}/lib/libonnxruntime.1.23.2.dylib" target/release/libonnxruntime.dylib
-          cp "$RUNNER_TEMP/${ORT_MAC_X64}/LICENSE" target/release/onnxruntime-LICENSE.txt
+          cp "$RUNNER_TEMP/${{ matrix.ort }}/lib/${{ matrix.ort_lib }}" "target/release/${{ matrix.ort_as }}"
+          cp "$RUNNER_TEMP/${{ matrix.ort }}/LICENSE" target/release/onnxruntime-LICENSE.txt
 
       - name: Pack
         run: |
@@ -148,7 +158,7 @@ jobs:
       - name: Check the glibc floor (Linux)
         if: runner.os == 'Linux'
         run: |
-          for b in scrybe-rs scrybe-relay; do
+          for b in scrybe-rs scrybe-relay libonnxruntime.so; do
             NEWEST="$(objdump -T "dist/$PKG/$b" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
             echo "$b needs glibc $NEWEST (floor $GLIBC_FLOOR)"
             [ "$(printf '%s\n%s\n' "$NEWEST" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] || { echo "$b needs a newer glibc than $GLIBC_FLOOR"; exit 1; }

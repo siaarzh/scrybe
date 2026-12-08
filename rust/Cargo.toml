@@ -16,7 +16,7 @@ members = ["relay"]
 [features]
 default = []
 mimalloc = ["dep:mimalloc"]
-# Parity experiment: load an onnxruntime shared library from ORT_DYLIB_PATH.
+# Load onnxruntime at run time (ORT_DYLIB_PATH, or the library beside the binary): the Linux and Intel Mac packages.
 ort-dynamic = ["ort/load-dynamic"]
 
 [dependencies]
