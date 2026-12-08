@@ -222,6 +222,8 @@ jobs:
   linux-contract:
     # The Ubuntu 22.04 build, unpacked on a current runner, against the whole contract suite.
     needs: package
+    # Runs whenever the Linux archive exists, whatever happened to the other systems.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults:
@@ -301,6 +303,7 @@ jobs:
   npm-install:
     # Installs `scrybe-cli` from the tarballs, offline, on each system, and runs the command it puts on the path.
     needs: npm-packages
+    if: ${{ !cancelled() && needs.npm-packages.result == 'success' }}
     strategy:
       matrix:
         include:
