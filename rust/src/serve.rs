@@ -14,6 +14,7 @@ use crate::index::refuse_live_data_dir;
 use crate::jobs::{self, Queue, Request};
 use crate::lifecycle::Lifecycle;
 use crate::locks::{self, Lock};
+use crate::rss_guard;
 use crate::manage;
 use crate::mcp::{self, Answer, Failed, Reason};
 use crate::mcp_http;
@@ -62,6 +63,8 @@ struct Daemon {
     draining: AtomicBool,
     closing: AtomicBool,
     shutting_down: AtomicBool,
+    /// A memory restart of an always-on server owes a replacement, whichever way this process ends.
+    respawn_owed: AtomicBool,
     /// True once the server takes no more connections.
     stopping: tokio::sync::watch::Sender<bool>,
     in_flight: Arc<AtomicUsize>,
@@ -784,19 +787,35 @@ impl Daemon {
 
     async fn shutdown(self: Arc<Self>, why: String) {
         if self.begin_shutdown() {
-            self.drain_and_leave(why).await;
+            self.drain_and_leave(why, None).await;
         }
     }
 
+    /// The memory guard's restart: a short drain, and a replacement for an always-on server once this one
+    /// has let go of the data dir. False when a shutdown was already under way.
+    fn restart(self: &Arc<Self>, reason: &'static str, drain: Duration) -> bool {
+        if !self.begin_shutdown() {
+            return false;
+        }
+        let respawn = self.lifecycle.lock().unwrap().always_on();
+        self.respawn_owed.store(respawn, Ordering::SeqCst);
+        if respawn {
+            // Held until the replacement is started, so no caller starts a rival meanwhile.
+            *SPAWNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(locks::acquire(locks::SPAWN));
+        }
+        tokio::spawn(self.clone().drain_and_leave(format!("rss-guard:{reason}"), Some(drain)));
+        true
+    }
+
     /// `shutdown` in main.ts: keep answering while jobs finish, then close and exit.
-    async fn drain_and_leave(self: Arc<Self>, why: String) {
+    async fn drain_and_leave(self: Arc<Self>, why: String, cap: Option<Duration>) {
         daemon_log::line(&format!("[scrybe daemon] {why} — shutting down"));
         self.draining.store(true, Ordering::SeqCst);
         self.watching.stop();
         if let Some(tickets) = &self.tickets {
             tickets.stop();
         }
-        let cap = Duration::from_millis(crate::jsstr::env_int("SCRYBE_DAEMON_SHUTDOWN_MAX_WAIT_MS").map_or(30 * 60 * 1000, |n| n as u64));
+        let cap = cap.unwrap_or_else(|| Duration::from_millis(crate::jsstr::env_int("SCRYBE_DAEMON_SHUTDOWN_MAX_WAIT_MS").map_or(30 * 60 * 1000, |n| n as u64)));
         let begun = Instant::now();
         loop {
             let active = self.queue.active_count();
@@ -813,7 +832,7 @@ impl Daemon {
         self.closing.store(true, Ordering::SeqCst);
         self.queue.stop();
         self.stop_serving().await;
-        leave();
+        leave(self.respawn_owed.load(Ordering::SeqCst), 0);
     }
 
     /// `stopHttpServer`: no more connections, event streams end, and every request being answered gets its answer.
@@ -828,12 +847,12 @@ impl Daemon {
     /// `handleTerminationSignal`: the first asks, one during any shutdown insists.
     fn signalled(self: &Arc<Self>, signal: &'static str) {
         if self.begin_shutdown() {
-            tokio::spawn(self.clone().drain_and_leave(signal.to_string()));
+            tokio::spawn(self.clone().drain_and_leave(signal.to_string(), None));
             return;
         }
         daemon_log::line(&format!("[scrybe daemon] {signal} received again while shutting down — forcing immediate exit"));
         jobs::diag(json!({ "level": "warn", "event": "daemon.shutdown.escalated", "signal": signal }));
-        leave();
+        leave(self.respawn_owed.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -858,10 +877,68 @@ fn with_projects(mut job: Value) -> Value {
 /// Held for the server's life; `None` on a data dir that can't hold a lock.
 static OWNER: Mutex<Option<locks::Held>> = Mutex::new(None);
 
-fn leave() -> ! {
+/// The spawn lock a memory restart holds until its replacement is started.
+static SPAWNING: Mutex<Option<locks::Lock>> = Mutex::new(None);
+
+/// Lets go of the pidfile and the data dir, starts a replacement when one is owed, and exits.
+fn leave(respawn: bool, code: i32) -> ! {
     let _ = std::fs::remove_file(pidfile_path());
     drop(OWNER.lock().unwrap_or_else(|e| e.into_inner()).take());
-    std::process::exit(0)
+    if respawn {
+        // A duplicate loses the ownership lock and exits; no server at all would stay that way.
+        if let Err(e) = crate::spawn::spawn_server(Duration::from_secs(10)) {
+            daemon_log::line(&format!("[scrybe daemon] rss-guard respawn failed: {e}"));
+        }
+    }
+    drop(SPAWNING.lock().unwrap_or_else(|e| e.into_inner()).take());
+    std::process::exit(code)
+}
+
+/// The sampler and the memory guard: a sample now and every interval after, and on each later one the guard's decision.
+async fn guard_memory(d: Arc<Daemon>, every: Duration, limits: rss_guard::Limits) {
+    if let Some(rss) = crate::phase::rss_bytes() {
+        jobs::diag(rss_guard::sample_record(rss));
+    }
+    loop {
+        tokio::time::sleep(every).await;
+        if d.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(rss) = crate::phase::rss_bytes() else { continue };
+        jobs::diag(rss_guard::sample_record(rss));
+        if !limits.enabled() {
+            continue;
+        }
+        let stats = d.queue.stats();
+        let (active, pending) = (stats["active"].as_u64().unwrap_or(0) as usize, stats["pending"].as_u64().unwrap_or(0) as usize);
+        let (decision, record) = rss_guard::evaluate(&limits, rss, active, pending);
+        if let Some(record) = record {
+            jobs::diag(record);
+        }
+        if !decision.restarts() {
+            continue;
+        }
+        let reason = decision.reason();
+        daemon_log::line(&format!("[scrybe daemon] rss-guard triggering self-restart ({reason})"));
+        if d.restart(reason, limits.restart_drain) {
+            arm_restart_watchdog(&d, reason, limits.window(0));
+        }
+        return;
+    }
+}
+
+/// A restart still not done after `window` has hung; the process ends itself, with an error code so a service manager brings it back.
+fn arm_restart_watchdog(d: &Arc<Daemon>, reason: &'static str, window: Duration) {
+    let d = d.clone();
+    // A thread, so a stuck runtime can't hold it up.
+    std::thread::spawn(move || {
+        std::thread::sleep(window);
+        let ms = window.as_millis() as u64;
+        jobs::diag(json!({ "event": "rss-guard.restart-watchdog-timeout", "level": "error", "reason": reason, "windowMs": ms, "consecutiveFailures": 1, "escalating": true }));
+        daemon_log::line(&format!("[scrybe daemon] rss-guard restart did not complete within {ms}ms ({reason}) — forcing exit"));
+        jobs::diag(json!({ "level": "error", "event": "rss-guard.restart-escalated-exit", "reason": reason, "windowMs": ms, "consecutiveFailures": 1 }));
+        leave(d.respawn_owed.load(Ordering::SeqCst), 1);
+    });
 }
 
 async fn handle(mut socket: TcpStream, d: Arc<Daemon>) -> Result<()> {
@@ -1264,7 +1341,7 @@ pub async fn serve(store: Store) -> Result<()> {
     let tickets = ticket_poll::start(queue.clone(), idle.clone(), &projects);
     let watching = watch::start(queue.clone(), idle, health.clone(), &projects);
     let (stopping, mut stop) = tokio::sync::watch::channel(false);
-    let d = Arc::new(Daemon { store, queue: queue.clone(), autogc, backfill, lifecycle: Mutex::new(Lifecycle::from_env(now)), health, state, watching, tickets, started_at: now, started_iso, port, draining: AtomicBool::new(false), closing: AtomicBool::new(false), shutting_down: AtomicBool::new(false), stopping, in_flight: Arc::default() });
+    let d = Arc::new(Daemon { store, queue: queue.clone(), autogc, backfill, lifecycle: Mutex::new(Lifecycle::from_env(now)), health, state, watching, tickets, started_at: now, started_iso, port, draining: AtomicBool::new(false), closing: AtomicBool::new(false), shutting_down: AtomicBool::new(false), respawn_owed: AtomicBool::new(false), stopping, in_flight: Arc::default() });
     autogc::sweep_ephemeral(&queue);
     let checker = queue.clone();
     tokio::spawn(async move { checker.check_tables().await });
@@ -1283,6 +1360,10 @@ pub async fn serve(store: Store) -> Result<()> {
     });
 
     tokio::spawn(listen_for_signals(d.clone()));
+    let every = rss_guard::sample_interval(std::env::var("SCRYBE_DAEMON_MEM_SAMPLE_MS").ok().as_deref());
+    if !every.is_zero() {
+        tokio::spawn(guard_memory(d.clone(), every, rss_guard::Limits::from_env()));
+    }
 
     loop {
         let (socket, _) = tokio::select! {

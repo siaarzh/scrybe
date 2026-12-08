@@ -3016,6 +3016,133 @@ describe("add_source for a Forgejo tracker", () => {
   });
 });
 
+// ─── The server's memory guard ───────────────────────────────────────────────
+
+const MiB = 1024 * 1024;
+const guardEnv = (extra) => ({ SCRYBE_DAEMON_MEM_SAMPLE_MS: "1000", ...extra });
+
+/** Kills whatever server holds the pidfile until none comes back, since a guard set this low restarts every second. */
+async function killEveryServer(w) {
+  for (let quiet = 0, round = 0; quiet < 3 && round < 40; round++) {
+    const pf = w.pidfile();
+    if (pf) {
+      quiet = 0;
+      try { process.kill(pf.pid, "SIGKILL"); } catch { /* gone */ }
+      rmSync(join(w.data, "daemon.pid"), { force: true });
+    } else {
+      quiet++;
+    }
+    await sleep(700);
+  }
+}
+
+describe("the memory guard", () => {
+  test("an idle always-on server over the soft ceiling restarts into a new process", async (t) => {
+    const w = await makeWorld({ serverEnv: guardEnv({ SCRYBE_DAEMON_MAX_RSS_MB: "1" }) });
+    try {
+      const r = await w.cliLive("daemon", "up");
+      if (r.stdout.startsWith("Skipping daemon start (container)")) return t.skip("this host counts as a container");
+      const first = w.pidfile();
+      assert.ok(first, r.stderr);
+      await until(() => { const pf = w.pidfile(); return pf && pf.pid !== first.pid; }, 30_000, "a replacement server");
+      const restart = w.logged("rss-guard.restart").find((x) => x.pid === first.pid) ?? w.logged("rss-guard.restart")[0];
+      assert.deepEqual([restart.reason, restart.thresholdBytes, restart.hardThresholdBytes, restart.queueActive, restart.queuePending], ["idle-restart", MiB, 3072 * MiB, 0, 0]);
+      assert.ok(restart.rssBytes > MiB);
+      const sample = w.logged("mem-sample")[0];
+      assert.ok(sample.rssBytes > MiB, JSON.stringify(sample));
+    } finally {
+      await killEveryServer(w);
+      await w.stop();
+    }
+  });
+
+  test("an on-demand server over the soft ceiling leaves and starts nothing", async (t) => {
+    const w = await makeWorld({ serverEnv: guardEnv({ SCRYBE_DAEMON_MAX_RSS_MB: "1", SCRYBE_DAEMON_KEEP_ALIVE: "0" }) });
+    try {
+      const r = await w.cliLive("daemon", "up");
+      if (r.stdout.startsWith("Skipping daemon start (container)")) return t.skip("this host counts as a container");
+      const first = w.pidfile();
+      assert.ok(first, r.stderr);
+      await until(() => w.pidfile() === null, 30_000, "the server to leave");
+      await sleep(3000);
+      assert.equal(w.pidfile(), null);
+      assert.equal(w.logged("rss-guard.restart")[0]?.reason, "idle-restart");
+    } finally {
+      await killEveryServer(w);
+      await w.stop();
+    }
+  });
+
+  test("a server with a job running waits, and the hard ceiling doesn't", async (t) => {
+    const fake = await fakeEmbedder();
+    let release = () => {};
+    fake.gate.hold = new Promise((r) => { release = r; });
+    const w = await makeWorld({ embedder: fake, serverEnv: guardEnv({ SCRYBE_DAEMON_MEM_SAMPLE_MS: "4000", SCRYBE_DAEMON_MAX_RSS_MB: "1", SCRYBE_DAEMON_KEEP_ALIVE: "0" }) });
+    try {
+      const r = await w.cliLive("daemon", "up");
+      if (r.stdout.startsWith("Skipping daemon start (container)")) return t.skip("this host counts as a container");
+      const first = w.pidfile();
+      const queued = await w.cliLive("daemon", "refresh", "-P", "demo");
+      assert.equal(queued.status, 0, queued.stderr + queued.stdout);
+      await until(() => w.logged("rss-guard.deferred").length >= 2, 30_000, "the guard to defer twice");
+      const deferred = w.logged("rss-guard.deferred")[0];
+      assert.equal(deferred.reason, "deferred-busy");
+      assert.equal(deferred.queueActive + deferred.queuePending, 1);
+      assert.equal(w.pidfile()?.pid, first.pid);
+      assert.equal(w.logged("rss-guard.restart").length, 0);
+    } finally {
+      release();
+      await killEveryServer(w);
+      await w.stop();
+      fake.close();
+    }
+
+    const fake2 = await fakeEmbedder();
+    let release2 = () => {};
+    fake2.gate.hold = new Promise((r) => { release2 = r; });
+    const w2 = await makeWorld({ embedder: fake2, serverEnv: guardEnv({ SCRYBE_DAEMON_MEM_SAMPLE_MS: "4000", SCRYBE_DAEMON_MAX_RSS_HARD_MB: "1", SCRYBE_DAEMON_KEEP_ALIVE: "0" }) });
+    try {
+      await w2.cliLive("daemon", "up");
+      const queued = await w2.cliLive("daemon", "refresh", "-P", "demo");
+      assert.equal(queued.status, 0, queued.stderr + queued.stdout);
+      await until(() => w2.pidfile() === null, 30_000, "the server to leave mid-job");
+      const restart = w2.logged("rss-guard.restart")[0];
+      assert.deepEqual([restart.reason, restart.thresholdBytes, restart.softThresholdBytes], ["hard-ceiling-restart", MiB, 1536 * MiB]);
+    } finally {
+      release2();
+      await killEveryServer(w2);
+      await w2.stop();
+      fake2.close();
+    }
+  });
+
+  test("ceilings at 0 sample but never restart, and a 0 interval doesn't sample", async (t) => {
+    const w = await makeWorld({ serverEnv: guardEnv({ SCRYBE_DAEMON_MAX_RSS_MB: "0", SCRYBE_DAEMON_MAX_RSS_HARD_MB: "0" }) });
+    try {
+      const r = await w.cliLive("daemon", "up");
+      if (r.stdout.startsWith("Skipping daemon start (container)")) return t.skip("this host counts as a container");
+      const first = w.pidfile();
+      await until(() => w.logged("mem-sample").length >= 3, 30_000, "three samples");
+      assert.equal(w.pidfile()?.pid, first.pid);
+      assert.equal(w.logged("rss-guard.restart").length + w.logged("rss-guard.deferred").length, 0);
+    } finally {
+      await killEveryServer(w);
+      await w.stop();
+    }
+    const w2 = await makeWorld({ serverEnv: { SCRYBE_DAEMON_MEM_SAMPLE_MS: "0", SCRYBE_DAEMON_MAX_RSS_MB: "1" } });
+    try {
+      await w2.cliLive("daemon", "up");
+      const first = w2.pidfile();
+      await sleep(3000);
+      assert.equal(w2.pidfile()?.pid, first.pid);
+      assert.equal(w2.logged("mem-sample").length + w2.logged("rss-guard.restart").length, 0);
+    } finally {
+      await killEveryServer(w2);
+      await w2.stop();
+    }
+  });
+});
+
 // ─── Projects, sources, branches and private ignore rules ────────────────────
 
 const INTERNAL = "internal error";

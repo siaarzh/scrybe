@@ -31,6 +31,7 @@ mod phase;
 mod pinned;
 mod presets;
 mod registry;
+mod rss_guard;
 mod reindex;
 mod rerank;
 mod scan;

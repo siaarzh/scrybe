@@ -57,7 +57,30 @@ pub fn rss_bytes() -> Option<u64> {
     u64::try_from(page).ok().map(|p| pages * p)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The task's resident size, as libuv reads it for Node.
+#[cfg(target_os = "macos")]
+pub fn rss_bytes() -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `info` is a writable buffer of exactly `size` bytes.
+    let n = unsafe { libc::proc_pidinfo(std::process::id() as libc::c_int, libc::PROC_PIDTASKINFO, 0, std::ptr::addr_of_mut!(info).cast(), size) };
+    (n == size).then_some(info.pti_resident_size)
+}
+
+/// The working set, as libuv reads it for Node.
+#[cfg(windows)]
+pub fn rss_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = cb;
+    // SAFETY: the pseudo-handle needs no closing and `counters` is `cb` bytes.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), std::ptr::addr_of_mut!(counters), cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn rss_bytes() -> Option<u64> {
     None
 }
