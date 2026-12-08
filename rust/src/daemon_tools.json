@@ -341,17 +341,18 @@
      "type": "string",
      "enum": [
       "gitlab",
-      "github"
+      "github",
+      "forgejo"
      ],
      "description": "Ticket provider (default: gitlab)"
     },
     "url": {
      "type": "string",
-     "description": "Provider base URL. Required for GitLab; optional for GitHub (defaults to https://api.github.com)"
+     "description": "Provider base URL. Required for GitLab and Forgejo (the instance root); optional for GitHub (defaults to https://api.github.com)"
     },
     "project": {
      "type": "string",
-     "description": "Provider-scoped project identifier: GitLab numeric id or path; GitHub owner/repo"
+     "description": "Provider-scoped project identifier: GitLab numeric id or path; GitHub or Forgejo owner/repo"
     },
     "token": {
      "type": "string",

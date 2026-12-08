@@ -225,6 +225,40 @@ export async function fakeGithub({ token = GITHUB_TOKEN } = {}) {
   return { url: `http://127.0.0.1:${server.address().port}`, state, close: () => server.close() };
 }
 
+export const FORGEJO_TOKEN = "contract-forgejo-token";
+export const FORGEJO_PROJECT = "acme/widgets";
+
+/** A minimal Forgejo / Gitea API under /api/v1: the repository, the issue list (pull requests included), one issue, its comments unpaginated, `limit`/`page` capped at 50, `since`, `token` auth. `intercept(url)` may answer instead. */
+export async function fakeForgejo({ token = FORGEJO_TOKEN } = {}) {
+  const state = { issues: [], comments: {}, log: [], intercept: null };
+  const server = http.createServer((req, res) => {
+    state.log.push({ url: req.url, auth: req.headers.authorization, accept: req.headers.accept });
+    const send = (code, body, headers = {}) => {
+      res.writeHead(code, { "Content-Type": "application/json", ...headers });
+      res.end(JSON.stringify(body));
+    };
+    const forced = state.intercept?.(req.url);
+    if (forced) return send(forced.code, forced.body ?? { message: "pushed back" }, forced.headers);
+    if (req.headers.authorization !== `token ${token}`) return send(401, { message: "token is required" });
+    const url = new URL(req.url, "http://localhost");
+    const m = url.pathname.match(/^\/api\/v1\/repos\/([^/]+\/[^/]+)(\/issues(?:\/(\d+)(\/comments)?)?)?$/);
+    if (!m || m[1] !== FORGEJO_PROJECT) return send(404, { message: "Not Found" });
+    if (m[2] === undefined) return send(200, { full_name: FORGEJO_PROJECT });
+    if (m[3] === undefined) {
+      const since = url.searchParams.get("since");
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 30), 50);
+      const n = Number(url.searchParams.get("page") ?? 1);
+      const all = state.issues.filter((i) => since === null || Date.parse(i.updated_at) >= Date.parse(since));
+      return send(200, all.slice((n - 1) * limit, n * limit));
+    }
+    const issue = state.issues.find((i) => i.number === Number(m[3]));
+    if (!issue) return send(404, { message: "Not Found" });
+    return send(200, m[4] ? (state.comments[issue.number] ?? []) : issue);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${server.address().port}`, state, close: () => server.close() };
+}
+
 export const FILES = {
   "src/widget.ts": "export function frobnicateWidget(size: number): number {\n  // widens the widget by a fixed margin\n  return size + 12;\n}\n\nexport class WidgetStore {\n  count = 0;\n  addWidget(): number {\n    this.count += 1;\n    return this.count;\n  }\n}\n",
   "src/gadget.py": "def calibrate_gadget(level):\n    \"\"\"Sets the gadget to a level.\"\"\"\n    return level * 3\n\n\nclass GadgetRack:\n    def mount(self, gadget):\n        return gadget\n",

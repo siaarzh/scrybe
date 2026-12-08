@@ -11,6 +11,7 @@ mod embed;
 mod embed_api;
 mod ephemeral;
 mod git;
+mod forgejo_issues;
 mod github_issues;
 mod gitlab_issues;
 mod http;

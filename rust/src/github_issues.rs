@@ -12,7 +12,7 @@ const DEFAULT_BASE_URL: &str = "https://api.github.com";
 const SCOPES: &str = "Ensure the token has Issues: Read-only and Metadata: Read-only scopes (fine-grained PAT) or repo/public_repo (classic PAT).";
 
 /// `parseInt(s, 10)`: the leading integer, or NaN.
-fn parse_int(s: &str) -> f64 {
+pub(crate) fn parse_int(s: &str) -> f64 {
     let t = s.trim_start();
     let (sign, rest) = match t.strip_prefix('-') {
         Some(r) => (-1.0, r),
@@ -26,12 +26,12 @@ fn parse_int(s: &str) -> f64 {
 }
 
 /// `setTimeout` semantics: NaN, below 1 or above 2^31-1 ms all become 1 ms.
-async fn delay(ms: f64) {
+pub(crate) async fn delay(ms: f64) {
     let ms = if ms.is_finite() && (1.0..=2_147_483_647.0).contains(&ms) { ms as u64 } else { 1 };
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
-fn header(res: &reqwest::Response, name: &str) -> Option<String> {
+pub(crate) fn header(res: &reqwest::Response, name: &str) -> Option<String> {
     res.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from)
 }
 
@@ -137,7 +137,7 @@ fn is_pull_request(issue: &Value) -> bool {
 }
 
 /// `(list ?? []).map((x) => x[key])`, JSON-encoded.
-fn names(v: Option<&Value>, key: &str) -> Result<String> {
+pub(crate) fn names(v: Option<&Value>, key: &str) -> Result<String> {
     match v {
         None | Some(Value::Null) => Ok("[]".into()),
         Some(Value::Array(items)) => {
@@ -180,7 +180,7 @@ fn repo_path(project_id: &str) -> String {
 }
 
 /// `x.user?.login ?? "unknown"`.
-fn login(v: &Value) -> String {
+pub(crate) fn login(v: &Value) -> String {
     match v.get("user").and_then(|u| u.get("login")) {
         Some(l) if !l.is_null() => js_str(l),
         _ => "unknown".into(),

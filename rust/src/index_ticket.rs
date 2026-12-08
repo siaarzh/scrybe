@@ -5,7 +5,7 @@ use crate::chunk::Sizes;
 use crate::config::Settings;
 use crate::embed;
 use crate::embed_api::{self, Entry, Halving};
-use crate::github_issues;
+use crate::{forgejo_issues, github_issues};
 use crate::gitlab_issues::{self, KnowledgeChunk};
 use crate::jsstr::env_int;
 use crate::index::{check_cancel, cursor_path, hashes_path, now_iso, repair_if_corrupt, Mode, Options, Progress, Records};
@@ -191,10 +191,21 @@ impl Run<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Tracker {
+    GitLab,
+    GitHub,
+    Forgejo,
+}
+
 pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Source, mode: Mode, options: &Options) -> Result<Value> {
     let source_id = source.source_id.as_str();
-    // Anything but "github" goes to the GitLab plugin.
-    let github = source.source_config.get("provider").and_then(Value::as_str) == Some("github");
+    // "github" and "forgejo" have their own plugins; anything else goes to the GitLab one.
+    let tracker = match source.source_config.get("provider").and_then(Value::as_str) {
+        Some("github") => Tracker::GitHub,
+        Some("forgejo") => Tracker::Forgejo,
+        _ => Tracker::GitLab,
+    };
     let embedding = registry::resolve_embedding(source)?;
     let table = registry::assign_table(project_id, source, &embedding)?;
     let max_chars = embedding.char_cap();
@@ -227,7 +238,11 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
     let cursor = if mode == Mode::Full { None } else { load_cursor(project_id, source_id) };
 
     let mut scan_phase = Phase::begin(&ctx, "scan");
-    let scan = if github { github_issues::scan_sources(project_id, source, cursor.as_deref()).await } else { gitlab_issues::scan_sources(project_id, source, cursor.as_deref()).await };
+    let scan = match tracker {
+        Tracker::GitHub => github_issues::scan_sources(project_id, source, cursor.as_deref()).await,
+        Tracker::Forgejo => forgejo_issues::scan_sources(project_id, source, cursor.as_deref()).await,
+        Tracker::GitLab => gitlab_issues::scan_sources(project_id, source, cursor.as_deref()).await,
+    };
     let scanned = match scan {
         Ok(s) => Ordered(s),
         Err(e) => {
@@ -317,7 +332,11 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
     let streamed: Result<()> = async {
         for key in &to_index {
             check_cancel(options)?;
-            let fetched = if github { github_issues::fetch_issue_chunks(project_id, source, key, sizes).await? } else { gitlab_issues::fetch_issue_chunks(project_id, source, key, sizes).await? };
+            let fetched = match tracker {
+                Tracker::GitHub => github_issues::fetch_issue_chunks(project_id, source, key, sizes).await?,
+                Tracker::Forgejo => forgejo_issues::fetch_issue_chunks(project_id, source, key, sizes).await?,
+                Tracker::GitLab => gitlab_issues::fetch_issue_chunks(project_id, source, key, sizes).await?,
+            };
             let Some(chunks) = fetched else { continue };
             let mut left = chunks.len();
             for c in chunks {

@@ -10,7 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { BUILD, CLI, GITHUB_PROJECT, GITHUB_TOKEN, GITLAB_PROJECT, GITLAB_TOKEN, LOCAL_MODEL, RELAY, SERVER, fakeEmbedder, fakeGithub, fakeModelHost, fakeReranker, rerankScoreFor, useLocalModel, fakeGitlab, makeWorld, sleep, until, vectorFor } from "./harness.mjs";
+import { BUILD, CLI, GITHUB_PROJECT, GITHUB_TOKEN, GITLAB_PROJECT, GITLAB_TOKEN, LOCAL_MODEL, RELAY, SERVER, fakeEmbedder, fakeGithub, fakeModelHost, fakeReranker, rerankScoreFor, useLocalModel, fakeGitlab, fakeForgejo, FORGEJO_PROJECT, FORGEJO_TOKEN, makeWorld, sleep, until, vectorFor } from "./harness.mjs";
 
 // Rows the TypeScript build wrote for the fixture trackers below, with the second one's addition after an edit.
 const GITLAB_ROWS = JSON.parse(readFileSync(new URL("./gitlab-rows.json", import.meta.url), "utf8"));
@@ -2524,6 +2524,200 @@ describe("GitHub issues, when the token fails", () => {
   });
 });
 
+// ─── Forgejo / Gitea issues ───────────────────────────────────────────────────
+
+// Recorded from the TypeScript build: set SCRYBE_CONTRACT_RECORD_FORGEJO to a folder to write it again.
+const FORGEJO_ROWS_FILE = new URL("./forgejo-rows.json", import.meta.url);
+const FORGEJO_ROWS = existsSync(FORGEJO_ROWS_FILE) ? JSON.parse(readFileSync(FORGEJO_ROWS_FILE, "utf8")) : { full: [], addedByChange: [] };
+const FORGEJO_FULL = [...FORGEJO_ROWS.full].sort(byId);
+const FORGEJO_AFTER_CHANGE = [...FORGEJO_ROWS.full, ...FORGEJO_ROWS.addedByChange].sort(byId);
+const RECORD_FORGEJO = process.env.SCRYBE_CONTRACT_RECORD_FORGEJO;
+const sameRows = (rows, expected, name) => {
+  if (RECORD_FORGEJO) return writeFileSync(join(RECORD_FORGEJO, `${name}.json`), JSON.stringify(summarize(rows), null, 1));
+  assert.deepEqual(summarize(rows), expected);
+};
+
+const fjUrl = (n) => `https://git.example.invalid/acme/widgets/issues/${n}`;
+const fjIssue = (number, o) => ({
+  number, title: "", body: "", user: { login: "alice" }, state: "open", updated_at: "2026-01-05T10:00:00Z", html_url: fjUrl(number),
+  labels: [], milestone: null, assignees: [], pull_request: null, ...o,
+});
+const fjComment = (id, body, o = {}) => ({ id, body, user: { login: "bob" }, created_at: "2026-01-06T09:30:00Z", html_url: `https://git.example.invalid/comment/${id}`, ...o });
+const fjPull = (number) => fjIssue(number, { title: `Pull ${number}`, body: "A pull request.", pull_request: { merged: false }, updated_at: "2026-01-03T11:00:00Z" });
+
+function seedForgejo(fj) {
+  fj.state.issues = [
+    fjIssue(1, {
+      title: "Widget misaligned on resize", body: "The widget drifts left.\n\n- resize the window\n- watch the margin\n", labels: [{ name: "Bug" }, { name: "UI" }],
+      assignees: [{ login: "alice" }, { login: "carol" }], milestone: { title: "Sprint 1", due_on: "2026-12-01T00:00:00Z" },
+    }),
+    fjIssue(2, { title: "Long checklist", body: LONG_DESCRIPTION, state: "closed", user: { login: "bob" }, updated_at: "2026-01-04T10:00:00Z", labels: null, assignees: null, milestone: { title: "No date", due_on: null } }),
+    fjIssue(3, { title: "Überprüfung der Größe – 日本語 😀", body: "  Zeile eins\r\n\r\nЗвёздочка ★\rletzte Zeile  ", labels: [{ name: "größe" }], user: null, updated_at: "2026-01-03T10:00:00Z" }),
+    // Enough pull requests that the last issue lands on the second page of 50.
+    ...Array.from({ length: 47 }, (_, i) => fjPull(10 + i)),
+    fjIssue(5, { title: "Pagination check", body: null, updated_at: "2026-01-02T10:00:00Z" }),
+  ];
+  fj.state.comments = {
+    1: [
+      fjComment(101, "Reproduced on the latest build.\r\nSee attached log.\r\n"),
+      fjComment(102, "Same here.", { user: null, html_url: "" }),
+      fjComment(103, "   \n "),
+      fjComment(104, "Fixed in the next release ✓ — thanks!", { user: { login: "carol" }, created_at: "" }),
+      fjComment(105, null),
+    ],
+    5: [fjComment(201, "Only comment, with no link of its own.", { html_url: undefined })],
+    10: [fjComment(301, "Looks good to me.")],
+  };
+}
+
+const forgejoSource = (fj, baseUrl = fj.url) => ({ source_id: "issues", source_config: { type: "ticket", provider: "forgejo", base_url: baseUrl, project_id: FORGEJO_PROJECT, token: "${CONTRACT_FORGEJO_TOKEN}" } });
+const FJ_LIST = "/api/v1/repos/acme/widgets/issues";
+const FJ_SCOPES = "Ensure the token has the read:issue and read:repository scopes.";
+
+describe("Forgejo issues", () => {
+  let fj, w, rows1;
+  before(async () => {
+    fj = await fakeForgejo();
+    seedForgejo(fj);
+    // A trailing slash on the instance root is allowed.
+    w = await makeWorld({ extraSources: [forgejoSource(fj, `${fj.url}/`)], serverEnv: { CONTRACT_FORGEJO_TOKEN: FORGEJO_TOKEN } });
+  });
+  after(async () => { await w.stop(); fj.close(); });
+
+  test("a full index writes the same rows, ids and metadata as today's build, pull requests left out", async (t) => {
+    const r = await indexIssues(w, "--full");
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const log = fj.state.log;
+    assert.ok(log.every((l) => l.auth === `token ${FORGEJO_TOKEN}` && l.accept === "application/json"), JSON.stringify(log[0]));
+    assert.equal(log[0].url, `${FJ_LIST}?state=all&type=issues&limit=50&page=1`);
+    assert.equal(log[1].url, `${FJ_LIST}?state=all&type=issues&limit=50&page=2`);
+    for (const n of [1, 2, 3, 5]) {
+      assert.ok(log.some((l) => l.url === `${FJ_LIST}/${n}`), `no request for issue ${n}`);
+      assert.ok(log.some((l) => l.url === `${FJ_LIST}/${n}/comments`), `no comments request for issue ${n}`);
+    }
+    assert.ok(log.every((l) => !/\/issues\/(1\d|[2-5]\d)\b/.test(l.url)), "a pull request was fetched");
+    rows1 = await knowledgeRows(w);
+    if (!rows1) return t.skip("no LanceDB module to read the table with: set SCRYBE_CONTRACT_NODE_MODULES");
+    sameRows(rows1, FORGEJO_FULL, "full");
+    assert.ok(rows1.every(sameVector), "a row's vector is not the embedding of its content");
+  });
+
+  test("the cursor and the hashes are saved", () => {
+    assert.match(JSON.parse(readFileSync(join(w.data, "cursors", "demo__issues.json"), "utf8")).updated_after, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
+    const hashes = JSON.parse(readFileSync(join(w.data, "hashes", "demo__issues___all_.json"), "utf8"));
+    assert.deepEqual(Object.keys(hashes).sort(), ["issues/1", "issues/2", "issues/3", "issues/5"]);
+  });
+
+  test("search_knowledge finds a Forgejo comment by its link", async () => {
+    const c = w.client();
+    await c.hello();
+    const { value, isError } = await c.call("search_knowledge", { project_id: "demo", query: "Only comment, with no link of its own", top_k: 20, source_id: "issues" });
+    assert.equal(isError, false);
+    const hit = value.find((h) => h.item_path === "issues/5#comment_201");
+    assert.equal(hit?.item_url, `${fjUrl(5)}#issuecomment-201`);
+  });
+
+  test("an incremental run asks for what changed and updates only that issue", async (t) => {
+    const cursor = JSON.parse(readFileSync(join(w.data, "cursors", "demo__issues.json"), "utf8")).updated_after;
+    const since = new Date(Date.parse(cursor) - 60_000).toISOString();
+    const changed = fj.state.issues.find((i) => i.number === 3);
+    changed.body = "Zeile eins, now rewritten.";
+    changed.updated_at = "2099-01-01T00:00:00Z";
+    fj.state.log.length = 0;
+    const r = await indexIssues(w);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const log = fj.state.log.map((l) => l.url);
+    assert.equal(log[0], `${FJ_LIST}?state=all&type=issues&since=${encodeURIComponent(since)}&limit=50&page=1`);
+    assert.deepEqual(log.slice(1).sort(), [`${FJ_LIST}/3`, `${FJ_LIST}/3/comments`]);
+    const rows2 = await knowledgeRows(w);
+    if (!rows2) return t.skip("no LanceDB module to read the table with: set SCRYBE_CONTRACT_NODE_MODULES");
+    sameRows(rows2, FORGEJO_AFTER_CHANGE, "after");
+  });
+
+  test("an unchanged tracker is read again but nothing is embedded", async () => {
+    const before = w.fake.log.length;
+    fj.state.log.length = 0;
+    const r = await indexIssues(w);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(w.fake.log.length, before);
+    assert.ok(fj.state.log.every((l) => !/issues\/\d/.test(l.url)), JSON.stringify(fj.state.log));
+  });
+});
+
+describe("Forgejo issues, when the API pushes back", () => {
+  let fj, w;
+  const listHits = () => fj.state.log.filter((l) => l.url.startsWith(`${FJ_LIST}?`)).length;
+  before(async () => {
+    fj = await fakeForgejo();
+    seedForgejo(fj);
+    w = await makeWorld({ extraSources: [forgejoSource(fj, `${fj.url}/api/v1`)], serverEnv: { CONTRACT_FORGEJO_TOKEN: FORGEJO_TOKEN } });
+  });
+  after(async () => { await w.stop(); fj.close(); });
+
+  test("a server error is retried after the wait it asks for", async (t) => {
+    let left = 1;
+    fj.state.intercept = (url) => (url.startsWith(`${FJ_LIST}?`) && left-- > 0 ? { code: 503, headers: { "Retry-After": "0" } } : null);
+    const r = await indexIssues(w, "--full");
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(listHits(), 3);
+    const rows = await knowledgeRows(w);
+    if (!rows) return t.skip("no LanceDB module to read the table with: set SCRYBE_CONTRACT_NODE_MODULES");
+    if (!RECORD_FORGEJO) assert.deepEqual(summarize(rows), FORGEJO_FULL);
+  });
+
+  test("an error that never clears stops after three retries, naming the status", async () => {
+    fj.state.intercept = (url) => (url.startsWith(`${FJ_LIST}?`) ? { code: 502, headers: { "Retry-After": "0" } } : null);
+    fj.state.log.length = 0;
+    const r = await indexIssues(w, "--full");
+    assert.notEqual(r.status, 0);
+    assert.ok((r.stderr + r.stdout).includes(`Forgejo API error 502 Bad Gateway for ${fj.url}/api/v1/repos/acme/widgets/issues?state=all&type=issues&limit=50&page=1`), r.stderr + r.stdout);
+    assert.equal(listHits(), 4);
+  });
+
+  test("an issue gone between the list and the fetch is skipped", async () => {
+    fj.state.intercept = (url) => (url === `${FJ_LIST}/2` ? { code: 404 } : null);
+    fj.state.log.length = 0;
+    const r = await indexIssues(w, "--full");
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const hashes = JSON.parse(readFileSync(join(w.data, "hashes", "demo__issues___all_.json"), "utf8"));
+    assert.deepEqual(Object.keys(hashes).sort(), ["issues/1", "issues/3", "issues/5"]);
+  });
+
+  test("a forbidden token fails at once, naming the scopes", async () => {
+    fj.state.intercept = (url) => (url.startsWith(`${FJ_LIST}?`) ? { code: 403 } : null);
+    fj.state.log.length = 0;
+    const r = await indexIssues(w, "--full");
+    assert.notEqual(r.status, 0);
+    assert.ok((r.stderr + r.stdout).includes(`Forgejo token for project "demo" is invalid or lacks access (HTTP 403). ${FJ_SCOPES}`), r.stderr + r.stdout);
+    assert.equal(listHits(), 1);
+  });
+});
+
+describe("Forgejo issues, when the token fails", () => {
+  let fj, w;
+  before(async () => {
+    fj = await fakeForgejo();
+    seedForgejo(fj);
+  });
+  after(async () => { await w?.stop(); fj.close(); });
+
+  test("an unset token variable fails before any request", async () => {
+    w = await makeWorld({ extraSources: [forgejoSource(fj)] });
+    const r = await indexIssues(w, "--full");
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr + r.stdout, /env var CONTRACT_FORGEJO_TOKEN not set \(referenced in scrybe config\)/);
+    assert.equal(fj.state.log.length, 0);
+    await w.stop();
+  });
+
+  test("a rejected token names the project and the scopes", async () => {
+    w = await makeWorld({ extraSources: [forgejoSource(fj)], serverEnv: { CONTRACT_FORGEJO_TOKEN: "not-the-token" } });
+    const r = await indexIssues(w, "--full");
+    assert.notEqual(r.status, 0);
+    assert.ok((r.stderr + r.stdout).includes(`Forgejo token for project "demo" is invalid or lacks access (HTTP 401). ${FJ_SCOPES}`), r.stderr + r.stdout);
+  });
+});
+
 // ─── Ticket sources: the server's own polling, and add_source ────────────────
 
 const tickerEvents = (feed, pick = () => true) => feed.events.filter((e) => e.event === "watcher.event" && e.detail?.phase === "ticket-poller" && e.detail.enqueued === true && pick(e));
@@ -2747,6 +2941,78 @@ describe("add_source with a token the tracker accepts", () => {
     const r = await c.call("add_source", addGitlab(gl, { source_id: "issues" }));
     assert.ok(wasRefused(r), JSON.stringify(r));
     assert.deepEqual(savedSources(w).filter((s) => s === "issues"), ["issues"]);
+  });
+});
+
+const addForgejo = (fj, extra = {}) => ({ project_id: "demo", source_id: "forge", source_type: "ticket", provider: "forgejo", url: fj.url, project: FORGEJO_PROJECT, token: "${CONTRACT_FORGEJO_TOKEN}", ...extra });
+
+describe("add_source for a Forgejo tracker", () => {
+  let fj, w, c, names;
+  before(async () => {
+    fj = await fakeForgejo();
+    seedForgejo(fj);
+    w = await makeWorld({ serverEnv: { CONTRACT_FORGEJO_TOKEN: FORGEJO_TOKEN, CONTRACT_BAD_FORGEJO_TOKEN: "not-the-token" } });
+    c = w.client();
+    await c.hello();
+    names = await c.toolNames();
+  });
+  after(async () => { await w.stop(); fj.close(); });
+
+  test("the tool lists forgejo as a provider", async () => {
+    const add = (await c.rpc("tools/list")).result.tools.find((t) => t.name === "add_source");
+    assert.deepEqual(add.inputSchema.properties.provider.enum, ["gitlab", "github", "forgejo"]);
+    assert.equal(add.inputSchema.properties.url.description, "Provider base URL. Required for GitLab and Forgejo (the instance root); optional for GitHub (defaults to https://api.github.com)");
+  });
+
+  test("a token the tracker rejects saves nothing", async (t) => {
+    if (!names.includes("add_source")) return t.skip(`${BUILD} has no add_source yet`);
+    const r = await c.call("add_source", addForgejo(fj, { token: "${CONTRACT_BAD_FORGEJO_TOKEN}" }));
+    assert.ok(wasRefused(r), JSON.stringify(r));
+    assert.equal(failureText(r), "internal error");
+    assert.deepEqual(fj.state.log.map((l) => [l.url, l.auth, l.accept]), [["/api/v1/repos/acme/widgets", "token not-the-token", "application/json"]]);
+    assert.deepEqual(savedSources(w), ["primary"]);
+  });
+
+  test("a repository that doesn't exist saves nothing", async (t) => {
+    if (!names.includes("add_source")) return t.skip(`${BUILD} has no add_source yet`);
+    fj.state.log.length = 0;
+    const r = await c.call("add_source", addForgejo(fj, { project: "acme/missing" }));
+    assert.ok(wasRefused(r), JSON.stringify(r));
+    assert.deepEqual(fj.state.log.map((l) => l.url), ["/api/v1/repos/acme/missing"]);
+    assert.deepEqual(savedSources(w), ["primary"]);
+  });
+
+  test("no URL, or a project without its repo, is refused before any request", async (t) => {
+    if (!names.includes("add_source")) return t.skip(`${BUILD} has no add_source yet`);
+    fj.state.log.length = 0;
+    for (const extra of [{ url: undefined }, { project: "acme" }]) {
+      const r = await c.call("add_source", addForgejo(fj, extra));
+      assert.ok(wasRefused(r), JSON.stringify(r));
+    }
+    assert.equal(fj.state.log.length, 0);
+    assert.deepEqual(savedSources(w), ["primary"]);
+  });
+
+  test("the tracker is not asked when the token variable is unset, and the caller is told which one", async (t) => {
+    if (!names.includes("add_source")) return t.skip(`${BUILD} has no add_source yet`);
+    fj.state.log.length = 0;
+    const r = await c.call("add_source", addForgejo(fj, { token: "${CONTRACT_UNSET_VAR}" }));
+    assert.ok(wasRefused(r), JSON.stringify(r));
+    unsetMessage(failureText(r), `Token for Forgejo source "${FORGEJO_PROJECT}" references env var CONTRACT_UNSET_VAR which is not set. Set it in your environment or in <DATA_DIR>/.env: CONTRACT_UNSET_VAR=<your-token>${daemonRemedy("CONTRACT_UNSET_VAR")}`);
+    assert.equal(fj.state.log.length, 0);
+  });
+
+  test("a good token saves the source and its first run indexes the issues", async (t) => {
+    if (!names.includes("add_source")) return t.skip(`${BUILD} has no add_source yet`);
+    fj.state.log.length = 0;
+    const r = await c.call("add_source", addForgejo(fj, { source_id: "issues" }));
+    assert.equal(r.isError, false, JSON.stringify(r));
+    assert.equal(r.value.ok, true);
+    assert.match(r.value.job_id, /^[0-9a-f]{8}$/);
+    assert.deepEqual([fj.state.log[0].url, fj.state.log[0].auth], ["/api/v1/repos/acme/widgets", `token ${FORGEJO_TOKEN}`]);
+    const saved = JSON.parse(readFileSync(join(w.data, "projects.json"), "utf8"))[0].sources.find((s) => s.source_id === "issues");
+    assert.deepEqual(saved.source_config, { type: "ticket", provider: "forgejo", base_url: fj.url, project_id: FORGEJO_PROJECT, token: "${CONTRACT_FORGEJO_TOKEN}" });
+    await until(hasIssue(c, "issues/5"), 60_000, "the first run to index the issues");
   });
 });
 
@@ -5664,7 +5930,7 @@ describe("help", () => {
 
   for (const [command, ...parts] of [
     ["index", "Usage: scrybe index ", "Comma-separated source IDs (e.g. primary,gitlab-issues)", "Examples: scrybe index -P myrepo scrybe index -P myrepo -S primary,gitlab-issues scrybe index --all"],
-    ["source add", "auto-enqueue a reindex", "[deprecated: use --token] GitLab personal access token", "scrybe source add -P myrepo -S gh-issues --type ticket --provider github"],
+    ["source add", "auto-enqueue a reindex", "[deprecated: use --token] GitLab personal access token", "scrybe source add -P myrepo -S gh-issues --type ticket --provider github", "Ticket provider: gitlab | github | forgejo (default: gitlab)", "scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo --url https://git.example.com --project owner/repo"],
     ["search code", "Search query", "Branch to search (default: current HEAD)", 'Example: scrybe search code -P myrepo "auth flow"'],
     ["daemon stop", "Gracefully stop the running daemon", "Abandon the drain", "scrybe daemon stop --force # don't wait for an in-flight reindex"],
     ["model preset add", "Provider key (voyage, openai, local, custom)", "scrybe model preset add together-bert --provider custom"],

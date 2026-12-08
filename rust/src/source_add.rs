@@ -3,7 +3,7 @@
 use crate::gitlab_issues::TicketConfig;
 use crate::jobs::{Queue, Request};
 use crate::registry;
-use crate::{github_issues, gitlab_issues};
+use crate::{forgejo_issues, github_issues, gitlab_issues};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -51,7 +51,7 @@ fn ticket_config(config: &Value) -> TicketConfig {
     TicketConfig { base_url: field("base_url"), project_id: field("project_id"), token: field("token") }
 }
 
-/// `validateToken`: GitHub has its own check, every other provider is read as GitLab.
+/// `validateToken`: GitHub and Forgejo have their own checks, every other provider is read as GitLab.
 async fn validate_token(config: &Value, in_server: bool) -> Result<()> {
     if config["type"] != "ticket" {
         return Ok(());
@@ -59,6 +59,8 @@ async fn validate_token(config: &Value, in_server: bool) -> Result<()> {
     let cfg = ticket_config(config);
     if config["provider"] == "github" {
         github_issues::validate_token(&cfg, in_server).await
+    } else if config["provider"] == "forgejo" {
+        forgejo_issues::validate_token(&cfg, in_server).await
     } else {
         gitlab_issues::validate_token(&cfg, in_server).await
     }
@@ -219,12 +221,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forgejo_reads_the_repository_with_the_token() {
+        let (url, seen) = serve_once("200 OK");
+        validate_token(&ticket("forgejo", &format!("{url}/"), "literal-token"), true).await.unwrap();
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("get /api/v1/repos/acme/widgets http/1.1"), "{request}");
+        assert!(request.contains("authorization: token literal-token"));
+        assert!(request.contains("accept: application/json"));
+    }
+
+    #[tokio::test]
+    async fn forgejo_refuses_a_rejected_token_or_a_missing_repository() {
+        for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found"] {
+            let (url, _) = serve_once(status);
+            let e = validate_token(&ticket("forgejo", &url, "t"), true).await.unwrap_err().to_string();
+            let code = &status[..3];
+            assert_eq!(e, format!("Forgejo token for project \"acme/widgets\" cannot read the repository (HTTP {code}). Check the owner/repo name and that the token has the read:issue and read:repository scopes."));
+        }
+        let (url, _) = serve_once("500 Internal Server Error");
+        let e = validate_token(&ticket("forgejo", &url, "t"), true).await.unwrap_err().to_string();
+        assert_eq!(e, "Forgejo API error 500 Internal Server Error during token validation");
+    }
+
+    #[tokio::test]
+    async fn forgejo_needs_a_url_and_an_owner_and_repo() {
+        let e = validate_token(&ticket("forgejo", "", "t"), true).await.unwrap_err().to_string();
+        assert_eq!(e, "Forgejo source needs a base URL (the instance root, e.g. https://git.example.com)");
+        let mut cfg = ticket("forgejo", "http://127.0.0.1:1", "t");
+        cfg["project_id"] = json!("acme");
+        let e = validate_token(&cfg, true).await.unwrap_err().to_string();
+        assert_eq!(e, "Forgejo project must be \"owner/repo\", got \"acme\"");
+    }
+
+    #[tokio::test]
     async fn an_unset_variable_is_told_to_the_caller_before_any_request() {
         let token = "${SCRYBE_TEST_TOKEN_THAT_IS_NOT_SET}";
-        for provider in ["github", "gitlab"] {
+        for provider in ["github", "gitlab", "forgejo"] {
             let e = validate_token(&ticket(provider, "http://127.0.0.1:1", token), true).await.unwrap_err();
             assert!(e.downcast_ref::<registry::CallerFacing>().is_some());
-            let label = if provider == "github" { "GitHub" } else { "GitLab" };
+            let label = match provider {
+                "github" => "GitHub",
+                "forgejo" => "Forgejo",
+                _ => "GitLab",
+            };
             assert!(e.to_string().starts_with(&format!("Token for {label} source \"acme/widgets\" references env var SCRYBE_TEST_TOKEN_THAT_IS_NOT_SET which is not set. Set it in your environment or in <DATA_DIR>/.env: SCRYBE_TEST_TOKEN_THAT_IS_NOT_SET=<your-token>. The daemon only")), "{e}");
         }
     }
