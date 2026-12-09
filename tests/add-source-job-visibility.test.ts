@@ -158,6 +158,7 @@ describe("T1 — happy path: daemon up → returns job_id + status", () => {
       projectId: "proj1",
       sourceId: "code",
       mode: "incremental",
+      manual: true,
     });
   });
 

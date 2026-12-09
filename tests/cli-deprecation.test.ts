@@ -83,9 +83,15 @@ describe("CLI deprecation warnings printed to stderr", () => {
 
   it("daemon kick: hidden background trigger, no deprecation warning", () => {
     // Git hooks call it on purpose; pointing them at `daemon refresh` would make hook runs person-started.
-    const r = run(["daemon", "kick"]);
-    expect(r.stderr).not.toContain("[deprecated]");
-    expect(r.stderr).toContain("Daemon is not running");
+    // Own data dir: earlier tests' `source add` may have started a daemon in the shared one.
+    const emptyDir = mkdtempSync(join(tmpdir(), "scrybe-cli-kick-"));
+    try {
+      const r = run(["daemon", "kick"], { SCRYBE_DATA_DIR: emptyDir });
+      expect(r.stderr).not.toContain("[deprecated]");
+      expect(r.stderr).toContain("Daemon is not running");
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
   });
 
   it("pin add: warning printed", () => {
