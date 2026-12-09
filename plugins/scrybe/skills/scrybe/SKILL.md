@@ -68,5 +68,7 @@ When the user invokes `/scrybe`:
   search scores better on natural language than on identifier fragments.
 - **Cross-repo by default.** If multiple projects are registered, a single `search_code` call
   spans all of them unless you pass `project_id`.
-- **Stale results?** Run `/scrybe` to reindex, or ask the user to run `scrybe daemon kick`
+- **Stale results?** Run `/scrybe` to reindex, or ask the user to run `scrybe daemon refresh`
   in their terminal (the background daemon keeps indexes fresh automatically when running).
+- **Read the index note.** When a searched source or branch is still building, paused or
+  not indexed, results carry a second text block saying so; treat those results as partial.
