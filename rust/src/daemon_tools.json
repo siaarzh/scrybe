@@ -178,6 +178,118 @@
   }
  },
  {
+  "name": "init",
+  "description": "Configure scrybe embedding providers and enqueue an initial index of all registered projects. Writes config.json and .env, then submits a reindex job for every registered project and returns a job_id to poll with reindex_status. API providers (voyage, openai, custom) are verified synchronously (key validity + dimension probe) — a bad key returns status 'validation_failed' immediately. The local provider is NOT verified synchronously: its model download and load are deferred into the reindex job (so init returns promptly instead of blocking on a multi-MB download). Poll reindex_status — a cold local model first reports a 'downloading-model' phase, and a load failure surfaces a friendly error on the job. If scrybe is already configured, returns status 'already_configured' without overwriting unless reconfigure:true is passed. Supported providers: local (default, no key needed), voyage, openai, custom (OpenAI-compatible endpoint).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "code_provider": {
+     "type": "string",
+     "enum": [
+      "local",
+      "voyage",
+      "openai",
+      "custom"
+     ],
+     "description": "Embedding provider for code sources. Default: 'local' (offline, no API key required)"
+    },
+    "code_model": {
+     "type": "string",
+     "description": "Model name for code sources. Defaults to provider default when omitted."
+    },
+    "code_api_key": {
+     "type": "string",
+     "description": "API key for code provider. Required for voyage, openai, or custom."
+    },
+    "code_base_url": {
+     "type": "string",
+     "description": "API base URL (required when code_provider = 'custom')"
+    },
+    "code_dim": {
+     "type": "number",
+     "description": "Expected dimensions for a custom code provider. Inferred from the float probe when omitted; a mismatch is rejected."
+    },
+    "code_encoding_format": {
+     "type": "string",
+     "enum": [
+      "float"
+     ],
+     "description": "Response encoding for a custom code provider. Defaults to float; setup verifies and persists this encoding."
+    },
+    "text_provider": {
+     "type": "string",
+     "enum": [
+      "local",
+      "voyage",
+      "openai",
+      "custom"
+     ],
+     "description": "Provider for text/knowledge sources. Defaults to same as code_provider."
+    },
+    "text_model": {
+     "type": "string",
+     "description": "Model for text/knowledge sources. Defaults to provider text model."
+    },
+    "text_api_key": {
+     "type": "string",
+     "description": "API key for text provider (only needed if text_provider differs from code_provider)."
+    },
+    "text_base_url": {
+     "type": "string",
+     "description": "Base URL for custom text provider."
+    },
+    "text_dim": {
+     "type": "number",
+     "description": "Expected dimensions for a custom text provider. Inferred from the float probe when omitted; a mismatch is rejected."
+    },
+    "text_encoding_format": {
+     "type": "string",
+     "enum": [
+      "float"
+     ],
+     "description": "Response encoding for a custom text provider. Defaults to float; setup verifies and persists this encoding."
+    },
+    "rerank_provider": {
+     "type": "string",
+     "description": "Reranker provider. Must match one of the embedding providers above."
+    },
+    "rerank_model": {
+     "type": "string",
+     "description": "Reranker model name (required when rerank_provider is set)."
+    },
+    "reconfigure": {
+     "type": "boolean",
+     "description": "When true, overwrite existing config even if already configured. Default: false."
+    }
+   },
+   "required": [
+    "code_provider"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "doctor",
+  "description": "Run a full scrybe health check and return a structured report. Checks cover: install integrity, Node version, DATA_DIR, embedding provider config & auth, data integrity (schema version, LanceDB tables, branch-tags.db), registered project freshness, daemon status (pidfile, HTTP health, autostart), git hooks, fetch-poller sync, and MCP config. Each check result includes an optional `remedy` field with actionable fix instructions. Use `section` to filter results to a specific category (e.g. 'Daemon', 'Embedding Provider'). Returns `healthy: true` when there are no `fail`-status checks.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "section": {
+     "type": "string",
+     "description": "Optional section filter. Limits returned checks to those whose `section` matches this value. Example: 'Daemon', 'Embedding Provider', 'Data Integrity'. Omit to return all checks."
+    }
+   },
+   "required": []
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
   "name": "status",
   "description": "Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, and API key presence. This is a lightweight read-only call — it does not validate credentials or run checks. For a full health check with remediation advice, use the `doctor` tool instead.",
   "inputSchema": {

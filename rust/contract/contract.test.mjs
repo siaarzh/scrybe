@@ -6384,3 +6384,166 @@ describe("the doctor command", () => {
     });
   });
 });
+
+describe("the init and doctor tools", () => {
+  let w, c, names, home;
+  before(async () => {
+    w = await makeWorld();
+    home = join(w.dir, "home");
+    mkdirSync(home);
+    // A scratch home, so the server's health check reads no real client config.
+    c = w.client({ extraEnv: { HOME: home, USERPROFILE: home } });
+    await c.hello();
+    names = await c.toolNames();
+  });
+  after(() => w.stop());
+  const ported = (t, tool) => {
+    if (names.includes(tool)) return true;
+    t.skip(`${BUILD} has no ${tool} tool yet`);
+    return false;
+  };
+  const init = async (args) => (await c.call("init", args)).value;
+  const config = () => readFileSync(join(w.data, "config.json"), "utf8");
+
+  test("both are listed with today's schemas", async (t) => {
+    if (!ported(t, "init") || !ported(t, "doctor")) return;
+    const tools = (await c.rpc("tools/list")).result.tools;
+    const initSpec = tools.find((x) => x.name === "init");
+    assert.deepEqual(initSpec.inputSchema.required, ["code_provider"]);
+    assert.deepEqual(Object.keys(initSpec.inputSchema.properties), ["code_provider", "code_model", "code_api_key", "code_base_url", "code_dim", "code_encoding_format", "text_provider", "text_model", "text_api_key", "text_base_url", "text_dim", "text_encoding_format", "rerank_provider", "rerank_model", "reconfigure"]);
+    assert.deepEqual(initSpec.inputSchema.properties.code_provider.enum, ["local", "voyage", "openai", "custom"]);
+    assert.deepEqual(initSpec.annotations, { idempotentHint: false, openWorldHint: false });
+    const doctorSpec = tools.find((x) => x.name === "doctor");
+    assert.deepEqual(Object.keys(doctorSpec.inputSchema.properties), ["section"]);
+    assert.deepEqual(doctorSpec.inputSchema.required, []);
+    assert.deepEqual(doctorSpec.annotations, { readOnlyHint: true, openWorldHint: false });
+  });
+
+  test("doctor gives the report, a summary that counts its rows, and healthy when nothing failed", async (t) => {
+    if (!ported(t, "doctor")) return;
+    const { value: d, isError } = await c.call("doctor");
+    assert.equal(isError, false);
+    assert.deepEqual(Object.keys(d), ["schemaVersion", "generatedAt", "scrybeVersion", "platform", "checks", "summary", "healthy"]);
+    const count = (s) => d.checks.filter((x) => x.status === s).length;
+    assert.deepEqual(d.summary, { ok: count("ok"), warn: count("warn"), fail: count("fail"), skip: count("skip") });
+    assert.equal(d.healthy, d.summary.fail === 0);
+  });
+
+  test("doctor with a section keeps only its rows and counts them again", async (t) => {
+    if (!ported(t, "doctor")) return;
+    const { value: d } = await c.call("doctor", { section: "Environment" });
+    assert.ok(d.checks.length > 0);
+    assert.ok(d.checks.every((x) => x.section === "Environment"));
+    assert.equal(d.summary.ok + d.summary.warn + d.summary.fail + d.summary.skip, d.checks.length);
+    const none = (await c.call("doctor", { section: "No such section" })).value;
+    assert.deepEqual([none.checks, none.summary, none.healthy], [[], { ok: 0, warn: 0, fail: 0, skip: 0 }, true]);
+  });
+
+  test("init on a configured data dir says so and changes nothing", async (t) => {
+    if (!ported(t, "init")) return;
+    const before = config();
+    assert.deepEqual(await init({ code_provider: "local" }), { ok: true, status: "already_configured", message: "Scrybe is already configured (presets: fake). Pass reconfigure:true to overwrite the existing configuration." });
+    assert.equal(config(), before);
+  });
+
+  test("init refuses what it can't use before writing anything", async (t) => {
+    if (!ported(t, "init")) return;
+    const before = config();
+    assert.deepEqual(await init({ code_provider: "voyage", reconfigure: true }), { ok: false, error: 'code_api_key is required for provider "voyage"' });
+    assert.deepEqual(await init({ code_provider: "custom", code_model: "m", reconfigure: true }), { ok: false, error: "code_base_url is required when code_provider is 'custom'" });
+    assert.deepEqual(await init({ code_provider: "local", code_encoding_format: "float", reconfigure: true }), { ok: false, error: "code_encoding_format is only valid for a custom provider" });
+    assert.deepEqual(await init({ code_provider: "custom", code_base_url: w.fake.url, code_model: "fake-model", reconfigure: true }), { ok: false, error: "text_base_url is required when text_provider is 'custom'" });
+    assert.deepEqual(await init({ code_provider: "local", text_provider: "openai", reconfigure: true }), { ok: false, error: 'text_api_key is required when text_provider ("openai") differs from code_provider' });
+    assert.equal(config(), before);
+    assert.equal(existsSync(join(w.data, ".env")), false);
+  });
+
+  test("init checks a custom endpoint first: a wrong size or no answer is a validation failure", async (t) => {
+    if (!ported(t, "init")) return;
+    const before = config();
+    const custom = { code_provider: "custom", code_base_url: w.fake.url, code_model: "fake-model", code_api_key: "k1", text_provider: "local", reconfigure: true };
+    assert.deepEqual(await init({ ...custom, code_dim: 99 }), {
+      ok: false,
+      status: "validation_failed",
+      validation: { ok: false, errorType: "other", message: "Provider returned 8d vectors, but the supplied dimensions are 99d. Check the model and encoding before changing dimensions." },
+      message: "Code provider validation failed: Provider returned 8d vectors, but the supplied dimensions are 99d. Check the model and encoding before changing dimensions.",
+    });
+    const dead = await init({ ...custom, code_base_url: "http://127.0.0.1:9/v1" });
+    assert.deepEqual(dead, { ok: false, status: "validation_failed", validation: { ok: false, errorType: "network", message: "fetch failed" }, message: "Code provider validation failed: fetch failed" });
+    assert.equal(config(), before);
+  });
+
+  test("init with reconfigure writes config.json and .env, then queues every source", async (t) => {
+    if (!ported(t, "init")) return;
+    const r = await init({ code_provider: "custom", code_base_url: w.fake.url, code_model: "fake-model", code_api_key: "k1", text_provider: "local", reconfigure: true });
+    assert.equal(typeof r.job_id, "string");
+    assert.deepEqual(r, {
+      ok: true,
+      status: "configured",
+      job_id: r.job_id,
+      indexed_projects: ["demo"],
+      message: `Configuration written. Enqueued reindex for 1 project(s). Poll reindex_status with job_id "${r.job_id}" to track progress. The local embedding model will be downloaded during indexing — poll reindex_status to track download + index progress.`,
+    });
+    assert.equal(config(), JSON.stringify({
+      schema_version: 1,
+      embedding_presets: {
+        "0-code": { provider: "custom", model: "fake-model", credentials: "${SCRYBE_CUSTOM_0_API_KEY}", base_url: w.fake.url, dim: 8, encoding_format: "float" },
+        "local-text": { provider: "local", model: "Xenova/multilingual-e5-small" },
+      },
+      assignments: { code_preset: "0-code", text_preset: "local-text" },
+    }, null, 2) + "\n");
+    assert.equal(readFileSync(join(w.data, ".env"), "utf8"), "SCRYBE_CUSTOM_0_API_KEY=k1\n");
+    assert.equal(w.fake.log.at(-1).encoding, "float");
+  });
+});
+
+describe("the init command", () => {
+  let w, home;
+  before(async () => {
+    w = await makeWorld();
+    home = join(w.dir, "home");
+    mkdirSync(home);
+  });
+  after(() => w.stop());
+
+  // A scratch home, so no real client config is read or written.
+  const homeEnv = () => ({ ...w.env, SCRYBE_NO_AUTO_DAEMON: "1", HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), APPDATA: join(home, "AppData", "Roaming"), NO_COLOR: "1" });
+  const initWith = (input, ...args) => new Promise((resolve, reject) => {
+    const p = spawn(CLI[0], [...CLI.slice(1), "init", ...args], { env: homeEnv(), cwd: w.dir, windowsHide: true, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    p.stdout.on("data", (d) => { stdout += d; });
+    p.stderr.on("data", (d) => { stderr += d; });
+    if (input !== undefined) p.stdin.end(input);
+    const timer = setTimeout(() => { p.kill("SIGKILL"); reject(new Error(`init did not finish\n${stdout}\n${stderr}`)); }, 60_000);
+    p.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+  const clientFiles = [".claude.json", ".cursor", ".codex", join(".config", "Code")];
+  const files = () => [readFileSync(join(w.data, "config.json"), "utf8"), readFileSync(join(w.data, "projects.json"), "utf8"), existsSync(join(w.data, ".env")), clientFiles.filter((f) => existsSync(join(home, f)))];
+
+  test("with nothing on standard input it asks the first question, then leaves with code 0 and writes nothing", async () => {
+    const before = files();
+    const r = await initWith(undefined);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /Scrybe setup wizard/);
+    assert.match(r.stdout, /Provider for code sources/);
+    assert.match(r.stdout, /Local \(in-process\)/);
+    assert.doesNotMatch(r.stdout, /Local model for code sources/);
+    assert.deepEqual(files(), before);
+  });
+
+  test("keys piped in answer the question they arrive at, and the rest of that read is dropped", async () => {
+    const before = files();
+    const r = await initWith("\x1b[B\x1b[B\r\r\r", "--register-only");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /Model for code sources/);
+    assert.doesNotMatch(r.stdout, /API key for openai/);
+    assert.deepEqual(files(), before);
+  });
+
+  test("--help names --register-only", async () => {
+    const r = await w.cliWith({ HOME: home, USERPROFILE: home }, "init", "--help");
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /--register-only/);
+    assert.match(r.stdout, /First-run wizard/);
+  });
+});

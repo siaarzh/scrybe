@@ -25,12 +25,15 @@ mod lifecycle;
 mod locks;
 mod manage;
 mod mcp;
+mod mcp_config;
 mod mcp_http;
 mod model;
+mod onboarding;
 mod ops;
 mod phase;
 mod pinned;
 mod presets;
+mod prompt;
 mod registry;
 mod rss_guard;
 mod reindex;
@@ -124,6 +127,12 @@ enum Command {
     /// Show scrybe health (daemon + all projects)
     #[command(visible_alias = "ps")]
     Status(status::StatusArgs),
+    /// First-run wizard: provider setup, repo discovery, MCP auto-configuration
+    Init {
+        /// Register repos + write MCP config, skip indexing (CI/scripting)
+        #[arg(long = "register-only")]
+        register_only: bool,
+    },
     /// Diagnose scrybe configuration and data integrity
     Doctor(doctor::DoctorArgs),
     /// Manage the background scrybe daemon
@@ -334,6 +343,7 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::DropEphemeral(args) => cli::drop_ephemeral(store, args).await,
         Command::Gc(args) => ops::gc(store, args).await,
         Command::Status(args) => status::status(store, args).await,
+        Command::Init { register_only } => Box::pin(onboarding::run_wizard(store, register_only)).await,
         Command::Doctor(args) => Box::pin(doctor::doctor(store, args)).await,
         Command::Ignore { action } => ops::ignore(action),
         Command::Daemon { action } => ops::daemon(store, action).await,

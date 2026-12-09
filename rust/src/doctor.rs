@@ -203,7 +203,7 @@ fn run_quiet(program: &str, args: &[&str], timeout: Duration) -> Option<String> 
 }
 
 /// `os.homedir()`.
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     PathBuf::from(std::env::var(var).unwrap_or_default())
 }
@@ -982,7 +982,7 @@ fn locking_check(dir: &Path) -> Check {
 }
 
 /// `getInstallStatus`: the method, when autostart is set up.
-fn install_method() -> Option<&'static str> {
+pub(crate) fn install_method() -> Option<&'static str> {
     if cfg!(windows) {
         if run_quiet("schtasks", &["/query", "/tn", "scrybe-daemon", "/fo", "LIST"], Duration::from_secs(5)).is_some() {
             return Some("windows-schtasks");
@@ -1359,7 +1359,7 @@ impl Report {
     pub fn count(&self, status: Status) -> usize {
         self.checks.iter().filter(|c| c.status == status).count()
     }
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "schemaVersion": 1,
             "generatedAt": self.generated_at,

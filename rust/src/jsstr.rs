@@ -15,7 +15,8 @@ pub fn js_slice(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn is_js_space(c: char) -> bool {
+/// JavaScript's `\s` and what `trim` strips.
+pub fn is_js_space(c: char) -> bool {
     matches!(c, '\u{9}'..='\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
 }
 

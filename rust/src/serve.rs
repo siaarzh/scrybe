@@ -10,6 +10,7 @@ use crate::daemon_log;
 use crate::ephemeral;
 use crate::jsstr::{js_trim, parse_int, parse_json};
 use crate::presets;
+use crate::onboarding;
 use crate::index::refuse_live_data_dir;
 use crate::jobs::{self, Queue, Request};
 use crate::lifecycle::Lifecycle;
@@ -691,6 +692,15 @@ impl Daemon {
         Ok(ephemeral::drop_result(&self.queue, job, &dropped).await)
     }
 
+    /// The `init` tool: queued through the same route `submitReindex` posts to.
+    async fn init_tool(&self, a: &Value) -> Value {
+        let submit = |project: &str, source: &str| -> Option<String> {
+            let r = self.kick(&json!({ "projectId": project, "sourceId": source, "mode": "incremental", "manual": true })).ok()?;
+            r["jobs"][0]["jobId"].as_str().map(String::from)
+        };
+        onboarding::init_tool(a, || self.refuse_if_draining(), submit).await
+    }
+
     fn status_tool(&self) -> Value {
         let mut out = json!({ "version": VERSION, "daemon_running": true, "daemon_pid": std::process::id(), "daemon_port": self.port, "daemon_version": VERSION });
         for (k, v) in registry::embedding_status().as_object().into_iter().flatten() {
@@ -707,6 +717,8 @@ impl Daemon {
             "index_ephemeral" => Some(ephemeral::index_branch(&self.queue, args, || self.refuse_if_draining()).await),
             "drop_ephemeral" => Some(self.drop_ephemeral(args).await),
             "remove_project" => Some(self.remove_project(args["project_id"].as_str().unwrap_or("")).await),
+            "doctor" => Some(Ok(onboarding::doctor_tool(&self.store, args).await)),
+            "init" => Some(Ok(self.init_tool(args).await)),
             _ => self.run_tool(name, args),
         };
         let Some(outcome) = outcome else { return mcp::call(&self.store, name, args).await };

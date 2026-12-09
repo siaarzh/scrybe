@@ -121,7 +121,7 @@ pub fn read_scrybe_config() -> Result<Option<Value>> {
 }
 
 /// `writeScrybeConfig`: two-space JSON and a final newline, renamed into place.
-fn write_scrybe_config(cfg: &Value) -> Result<()> {
+pub(crate) fn write_scrybe_config(cfg: &Value) -> Result<()> {
     std::fs::create_dir_all(data_dir())?;
     let path = config_path();
     let tmp = path.with_extension("json.tmp");
