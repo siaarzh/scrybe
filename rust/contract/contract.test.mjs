@@ -1588,6 +1588,75 @@ describe("a running server that lacks a token's variable", { skip: process.platf
   });
 });
 
+describe("a fresh data dir's starter config", () => {
+  const LOCAL = { provider: "local", model: "Xenova/multilingual-e5-small", prompt_template: { query: "query: ", passage: "passage: " }, max_input_tokens: 512 };
+  // Two starts, because the TypeScript build writes the file on its second.
+  const fresh = async (dotenv, extra = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), "scrybe-starter-"));
+    const data = join(dir, "data");
+    mkdirSync(data);
+    if (dotenv !== undefined) writeFileSync(join(data, ".env"), dotenv);
+    const env = { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR, SCRYBE_DATA_DIR: data, SCRYBE_NO_AUTO_DAEMON: "1", ...extra };
+    for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
+    let stderr = "";
+    for (let i = 0; i < 2; i++) {
+      const r = await new Promise((resolve) => {
+        const p = spawn(CLI[0], [...CLI.slice(1), "project", "list"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        let err = "";
+        p.stderr.on("data", (d) => { err += d; });
+        p.on("close", (status) => resolve({ status, err }));
+      });
+      assert.equal(r.status, 0, r.err);
+      stderr += r.err;
+    }
+    const read = (f) => (existsSync(join(data, f)) ? readFileSync(join(data, f), "utf8") : undefined);
+    const out = { config: read("config.json"), env: read(".env"), notes: stderr.split(/\r?\n/).filter((l) => l.includes("migration:")) };
+    rmSync(dir, { recursive: true, force: true });
+    return out;
+  };
+
+  test("with no settings it points both slots at the local model", async () => {
+    const r = await fresh();
+    assert.equal(r.config, JSON.stringify({ schema_version: 1, embedding_presets: { "local-default-code": LOCAL, "local-default-text": LOCAL }, assignments: { code_preset: "local-default-code", text_preset: "local-default-text" } }, null, 2) + "\n");
+    assert.deepEqual(r.notes, ["[scrybe] migration: synthesized starter config.json from existing env vars. Run 'scrybe model show' to review, or 'scrybe init' to reconfigure."]);
+  });
+
+  test("a voyage key in .env with rerank on becomes presets, and the key is copied for rerank", async () => {
+    const r = await fresh("SCRYBE_CODE_EMBEDDING_BASE_URL=https://api.voyageai.com/v1\nSCRYBE_CODE_EMBEDDING_API_KEY=k1\nSCRYBE_RERANK=true");
+    assert.deepEqual(JSON.parse(r.config), {
+      schema_version: 1,
+      embedding_presets: { "migrated-code": { provider: "voyage", model: "voyage-code-3", credentials: "${SCRYBE_CODE_EMBEDDING_API_KEY}" }, "local-default-text": LOCAL },
+      assignments: { code_preset: "migrated-code", text_preset: "local-default-text", rerank_preset: "migrated-rerank" },
+      reranker_presets: { "migrated-rerank": { model: "rerank-2.5", credentials_from: "migrated-code" } },
+    });
+    assert.equal(r.env, "SCRYBE_CODE_EMBEDDING_BASE_URL=https://api.voyageai.com/v1\nSCRYBE_CODE_EMBEDDING_API_KEY=k1\nSCRYBE_RERANK=true\nSCRYBE_RERANK_API_KEY=k1\n");
+    assert.equal(r.notes[0], "[scrybe] migration: copied SCRYBE_CODE_EMBEDDING_API_KEY into SCRYBE_RERANK_API_KEY (rerank reuse compatibility)");
+  });
+
+  test("a custom endpoint keeps its URL, and a voyage-3 text model is moved to voyage-4", async () => {
+    const r = await fresh("SCRYBE_CODE_EMBEDDING_BASE_URL=http://127.0.0.1:9/v1\nSCRYBE_CODE_EMBEDDING_DIMENSIONS=768px\nSCRYBE_KNOWLEDGE_EMBEDDING_BASE_URL=https://api.voyageai.com/v1\nSCRYBE_KNOWLEDGE_EMBEDDING_MODEL=voyage-3\n");
+    const c = JSON.parse(r.config);
+    assert.deepEqual(c.embedding_presets["migrated-code"], { provider: "custom", model: "text-embedding-3-small", credentials: "${SCRYBE_CODE_EMBEDDING_API_KEY}", base_url: "http://127.0.0.1:9/v1", encoding_format: "float", dim: 768 });
+    assert.deepEqual(c.embedding_presets["migrated-text"], { provider: "voyage", model: "voyage-4", credentials: "${SCRYBE_KNOWLEDGE_EMBEDDING_API_KEY}" });
+    assert.match(r.notes.at(-1), /upgraded text embedding preset from voyage-3 to voyage-4/);
+  });
+
+  test("an existing config.json is left alone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrybe-starter-"));
+    try {
+      const data = join(dir, "data");
+      mkdirSync(data);
+      const mine = JSON.stringify({ schema_version: 1, embedding_presets: { mine: { provider: "custom", model: "m", dim: 8, base_url: "http://127.0.0.1:9/v1" } }, assignments: { code_preset: "mine", text_preset: "mine" } });
+      writeFileSync(join(data, "config.json"), mine);
+      const env = { ...process.env, SCRYBE_DATA_DIR: data, SCRYBE_NO_AUTO_DAEMON: "1", HOME: dir, USERPROFILE: dir };
+      for (let i = 0; i < 2; i++) execFileSync(CLI[0], [...CLI.slice(1), "project", "list"], { env, stdio: "ignore", windowsHide: true });
+      assert.equal(readFileSync(join(data, "config.json"), "utf8"), mine);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the status command", () => {
   let w;
   // The first command after an index may print a one-time notice, so it runs before anything is compared.
