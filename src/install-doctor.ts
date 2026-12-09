@@ -11,7 +11,7 @@
 import { createRequire } from "node:module";
 import { dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, writeFileSync, unlinkSync } from "node:fs";
+import { writeFileSync, unlinkSync } from "node:fs";
 import { spawnSync, spawn } from "node:child_process";
 
 // ── Landmark dependencies ────────────────────────────────────────────────────
@@ -191,23 +191,23 @@ export function attemptSelfRepair(b: BrokenInstall): boolean {
 
   // Recursion guard
   const sentinelFile = `${workspaceRoot}/.scrybe-repair-attempted`;
-  if (process.env["SCRYBE_SELF_REPAIR_ATTEMPTED"] === "1" || existsSync(sentinelFile)) {
+  const alreadyAttempted = (): boolean => {
     process.stderr.write(
       "[scrybe] Self-repair already attempted and failed.\n" +
       formatBrokenInstallText(b) + "\n",
     );
     return false;
-  }
+  };
+  if (process.env["SCRYBE_SELF_REPAIR_ATTEMPTED"] === "1") return alreadyAttempted();
 
   // Mark repair attempted (before running npm install, in case it crashes).
-  // Exclusive create closes the TOCTOU window between the existsSync() check
-  // above and this write (js/file-system-race) — if another process won the
-  // race and created the file first, the EEXIST is caught below same as any
-  // other write failure.
+  // The exclusive create is the existence check too, so nothing can slip in
+  // between a separate check and the write.
   try {
     writeFileSync(sentinelFile, new Date().toISOString(), { flag: "wx" });
-  } catch {
-    // Non-fatal — env var guard is the primary recursion stopper
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return alreadyAttempted();
+    // Any other write failure is non-fatal — env var guard is the primary recursion stopper
   }
 
   process.stderr.write("[scrybe] Incomplete install detected. Running npm install to repair...\n");
