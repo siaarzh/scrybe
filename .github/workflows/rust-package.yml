@@ -188,9 +188,6 @@ jobs:
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
           ROOT="$R"
-          # The starter config today's build writes on first run; this build doesn't write it yet.
-          P='{"provider":"local","model":"Xenova/multilingual-e5-small","prompt_template":{"query":"query: ","passage":"passage: "},"max_input_tokens":512}'
-          echo "{\"schema_version\":1,\"embedding_presets\":{\"local-default-code\":$P,\"local-default-text\":$P},\"assignments\":{\"code_preset\":\"local-default-code\",\"text_preset\":\"local-default-text\"}}" > "$SCRYBE_DATA_DIR/config.json"
           unset ORT_DYLIB_PATH
           "$B/scrybe-rs$EXT" --version
           "$B/scrybe-rs$EXT" project add --id smoke
@@ -356,6 +353,7 @@ jobs:
           [ "$GOT" = "$WANT" ] || { echo "expected $WANT"; exit 1; }
           npx --no-install scrybe project add --id npm-check
           npx --no-install scrybe project list | grep -q npm-check
+          grep -q '"code_preset": "local-default-code"' "$SCRYBE_DATA_DIR/config.json" || { echo "a fresh install wrote no starter config.json"; exit 1; }
           set +e
           npx --no-install scrybe project remove no-such-project
           CODE=$?
