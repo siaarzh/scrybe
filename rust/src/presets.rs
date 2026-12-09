@@ -267,7 +267,7 @@ pub fn assign_presets(code: Option<&str>, text: Option<&str>, rerank: Option<&st
 // ─── assign_preset ───────────────────────────────────────────────────────────
 
 /// Names a JavaScript object answers to before anything is stored in it, which `in` finds.
-fn inherited(name: &str) -> bool {
+pub(crate) fn inherited(name: &str) -> bool {
     matches!(name, "constructor" | "toString" | "valueOf" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toLocaleString" | "__proto__" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__")
 }
 

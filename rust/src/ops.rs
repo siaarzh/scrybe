@@ -120,7 +120,7 @@ pub(crate) fn client(timeout: Duration) -> Result<reqwest::Client> {
 }
 
 #[derive(PartialEq)]
-enum Probe {
+pub(crate) enum Probe {
     Healthy,
     Timeout,
     Refused,
@@ -141,7 +141,7 @@ async fn probe_once(port: i64, timeout: Duration) -> Probe {
 }
 
 /// `probeHealthRetried`: three probes over about a second before a port counts as gone.
-async fn probe_retried(port: i64) -> Probe {
+pub(crate) async fn probe_retried(port: i64) -> Probe {
     for i in 0..3 {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -155,7 +155,7 @@ async fn probe_retried(port: i64) -> Probe {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: i64) -> bool {
+pub(crate) fn pid_alive(pid: i64) -> bool {
     let Ok(raw) = i32::try_from(pid) else { return false };
     if raw <= 0 {
         return false;
@@ -175,7 +175,7 @@ fn pid_alive(pid: i64) -> bool {
 
 /// `isPidAlive`: a process that is still running, not one that has exited and is waiting to be reaped.
 #[cfg(windows)]
-fn pid_alive(pid: i64) -> bool {
+pub(crate) fn pid_alive(pid: i64) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     const STILL_ACTIVE: u32 = 259;
@@ -197,7 +197,7 @@ fn pid_alive(pid: i64) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pid_alive(_pid: i64) -> bool {
+pub(crate) fn pid_alive(_pid: i64) -> bool {
     false
 }
 

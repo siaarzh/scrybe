@@ -6139,3 +6139,248 @@ describe("help", () => {
     });
   }
 });
+
+describe("the doctor command", () => {
+  let w, home;
+  before(async () => {
+    w = await makeWorld();
+    home = join(w.dir, "home");
+    mkdirSync(home);
+    await w.index("--full");
+    await w.cli("projects");
+  });
+  after(() => w.stop());
+
+  // A scratch home, so no real client config is read and the MCP rows are the same everywhere.
+  const doctor = (extra = {}, ...args) => w.cliWith({ HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: undefined, ...extra }, "doctor", ...args);
+  const report = async (extra = {}, ...args) => {
+    const r = await doctor(extra, "--json", ...args);
+    let parsed;
+    try { parsed = JSON.parse(r.stdout); } catch { assert.fail(`doctor --json printed no JSON (exit ${r.status}): ${r.stdout}${r.stderr}`); }
+    const check = (id) => parsed.checks.find((c) => c.id === id) ?? assert.fail(`no check ${id} in ${parsed.checks.map((c) => c.id).join(" ")}`);
+    const row = (id) => {
+      const c = check(id);
+      return [c.status, c.message, c.remedy];
+    };
+    return { r, report: parsed, check, row };
+  };
+  const swapped = async (path, text, fn) => {
+    const had = existsSync(path) ? readFileSync(path, "utf8") : null;
+    writeFileSync(path, text);
+    try { return await fn(); } finally { if (had === null) rmSync(path, { force: true }); else writeFileSync(path, had); }
+  };
+  const configWith = (change) => {
+    const c = JSON.parse(readFileSync(join(w.data, "config.json"), "utf8"));
+    change(c);
+    return JSON.stringify(c, null, 2);
+  };
+
+  test("--json has the versioned shape, and the summary counts the rows", async () => {
+    const { report: d } = await report();
+    assert.deepEqual(Object.keys(d), ["schemaVersion", "generatedAt", "scrybeVersion", "platform", "checks", "summary"]);
+    assert.equal(d.schemaVersion, 1);
+    assert.match(d.generatedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.equal(typeof d.scrybeVersion, "string");
+    assert.equal(typeof d.platform, "string");
+    const order = ["id", "section", "title", "status", "message", "remedy", "data"];
+    for (const c of d.checks) {
+      const keys = Object.keys(c);
+      assert.deepEqual(keys, order.filter((k) => keys.includes(k)), JSON.stringify(c));
+      assert.deepEqual(keys.slice(0, 5), order.slice(0, 5), JSON.stringify(c));
+      assert.ok(["ok", "warn", "fail", "skip"].includes(c.status), c.status);
+    }
+    const tally = { ok: 0, warn: 0, fail: 0, skip: 0 };
+    for (const c of d.checks) tally[c.status]++;
+    assert.deepEqual(d.summary, tally);
+  });
+
+  test("a healthy world reports its provider, data, project and config in today's order", async () => {
+    const { r, report: d, row, check } = await report();
+    assert.equal(r.status, 0, r.stderr);
+    const sections = [...new Set(d.checks.map((c) => c.section))];
+    assert.deepEqual(sections, ["Environment", "Embedding Provider", "Data Integrity", "Project: demo", "Daemon", "MCP Configuration", "Config"]);
+    const ids = d.checks.map((c) => c.id);
+    assert.deepEqual(ids.slice(ids.indexOf("provider.config")), [
+      "provider.config", "provider.key_present", "provider.auth", "provider.dimensions_match",
+      "data.schema_version", "data.projects_json", "data.lancedb", "data.branch_tags_db",
+      "project.demo.primary.last_indexed", "project.demo.primary.chunk_count",
+      "daemon.pidfile", "daemon.http", "daemon.locking", "daemon.memory_cap", "daemon.always_on", "daemon.installed", "daemon.running", "daemon.hook.demo.primary",
+      "mcp.claude-code", "mcp.cursor", "mcp.codex", "mcp.cline", "mcp.roo-code",
+      "config.well_formed", "config.refs_resolve", "config.assignments_complete", "tables.consistent",
+    ]);
+    assert.deepEqual(ids.slice(0, 2), ["env.install_integrity", "env.data_dir"]);
+    for (const id of ["env.node_version", "env.scrybe_version", "env.model_cache", "env.npm_prefix_writable"]) assert.ok(ids.includes(id), id);
+    const dataDir = check("env.data_dir");
+    assert.deepEqual([dataDir.status, dataDir.title, dataDir.data.path], ["ok", "DATA_DIR", w.data]);
+    assert.match(dataDir.message, new RegExp(`^${w.data.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")} \\(\\d+(\\.\\d)? (B|KB|MB|GB)\\)$`));
+    assert.deepEqual(check("provider.config"), { id: "provider.config", section: "Embedding Provider", title: "Provider config", status: "ok", message: `${w.fake.url} / fake-model / 8d`, data: { baseUrl: w.fake.url, model: "fake-model", dimensions: 8 } });
+    assert.deepEqual(row("provider.key_present"), ["ok", "Set", undefined]);
+    assert.deepEqual(check("provider.auth").data, { dimensions: 8 });
+    assert.deepEqual(row("provider.auth"), ["ok", "OK (fake-model)", undefined]);
+    assert.deepEqual(row("provider.dimensions_match"), ["ok", "8d — matches config", undefined]);
+    assert.deepEqual(row("data.schema_version"), ["ok", "v4", undefined]);
+    assert.deepEqual(check("data.projects_json").data, { count: 1 });
+    assert.deepEqual(row("data.lancedb")[0], "ok");
+    assert.deepEqual(row("data.branch_tags_db"), ["ok", "Present", undefined]);
+    assert.equal(row("project.demo.primary.last_indexed")[0], "ok");
+    const chunks = check("project.demo.primary.chunk_count");
+    assert.equal(chunks.status, "ok");
+    assert.equal(chunks.message, `${chunks.data.count} chunks`);
+    assert.deepEqual(row("daemon.pidfile"), ["ok", "Not running (pidfile absent)", undefined]);
+    assert.deepEqual(row("daemon.http"), ["skip", "Skipped: daemon not running", undefined]);
+    assert.deepEqual(row("daemon.running"), ["warn", "Not running (no pidfile)", "Run `scrybe daemon start` to start the daemon"]);
+    assert.deepEqual(row("daemon.hook.demo.primary"), ["warn", "Not installed", `Run: scrybe hook install --project-id demo --repo ${w.repo}`]);
+    assert.deepEqual(row("config.well_formed"), ["ok", "schema_version=1, 1 preset(s)", undefined]);
+    assert.deepEqual(row("config.refs_resolve"), ["ok", "All credential references resolve", undefined]);
+    assert.deepEqual(row("config.assignments_complete"), ["ok", "code=fake, text=fake", undefined]);
+    assert.equal(row("tables.consistent")[0], "ok");
+  });
+
+  test("the plain text is the JSON report, section by section", async () => {
+    const { report: d } = await report();
+    const r = await doctor();
+    assert.equal(r.status, 0, r.stderr);
+    const icons = { ok: "✓", warn: "⚠", fail: "✗", skip: "–" };
+    const expected = ["", `Scrybe Doctor — v${d.scrybeVersion} — <time>`, "─".repeat(50)];
+    let section = "";
+    for (const c of d.checks) {
+      if (c.section !== section) { expected.push("", c.section); section = c.section; }
+      expected.push(`  ${icons[c.status]} ${c.title}: ${c.message}`);
+      if (c.remedy && (c.status === "fail" || c.status === "warn")) expected.push(...`    → ${c.remedy}`.split("\n"));
+    }
+    const { ok, warn, fail, skip } = d.summary;
+    expected.push("", `Summary: ${ok} ok, ${warn} warn, ${fail} fail${skip > 0 ? `, ${skip} skip` : ""}`, "");
+    const volatile = (t) => t.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/, "<time>").replace(/ \(\d+(\.\d)? (B|KB|MB|GB)\)$/, " (<size>)");
+    assert.deepEqual(r.stdout.split("\n").map(volatile), expected.map(volatile));
+  });
+
+  test("--strict exits 1 on a warning, plain doctor only on a failure", async () => {
+    const plain = await report();
+    assert.equal(plain.report.summary.fail, 0);
+    assert.ok(plain.report.summary.warn > 0);
+    assert.equal(plain.r.status, 0);
+    assert.equal((await report({}, "--strict")).r.status, 1);
+    assert.equal((await doctor({}, "--strict")).status, 1);
+  });
+
+  test("a config.json naming a preset that isn't there fails the provider and the config rows", async () => {
+    await swapped(join(w.data, "config.json"), configWith((c) => { c.assignments.code_preset = "nope"; }), async () => {
+      const { r, row } = await report();
+      assert.equal(r.status, 1);
+      assert.deepEqual(row("provider.config"), ["fail", 'embedding preset "nope" not found in config', "Fix config.json without replacing the malformed file through init"]);
+      for (const [id, title] of [["provider.key_present", "API key"], ["provider.auth", "Auth"], ["provider.dimensions_match", "Dimensions"]]) assert.deepEqual(row(id), ["skip", "Skipped: provider config error", undefined], title);
+      assert.deepEqual(row("config.well_formed"), ["fail", 'Unresolved preset references: code_preset: "nope"', "Run `scrybe model preset add` to create the missing presets"]);
+      assert.deepEqual(row("config.refs_resolve"), ["ok", "All credential references resolve", undefined]);
+    });
+  });
+
+  test("a preset whose size isn't what the endpoint returns fails the dimensions row", async () => {
+    await swapped(join(w.data, "config.json"), configWith((c) => { c.embedding_presets.fake.dim = 16; }), async () => {
+      const { r, row } = await report();
+      assert.equal(r.status, 1);
+      assert.deepEqual(row("provider.dimensions_match"), ["fail", "Config expects 16d but provider returns 8d", 'Update preset "fake" to match the provider\'s 8 dimensions, then rebuild affected indexes']);
+    });
+  });
+
+  test("a corrupt projects.json fails its row and lists no project", async () => {
+    const file = join(w.data, "projects.json");
+    await swapped(file, "{ this is not json", async () => {
+      const { r, report: d, check } = await report();
+      assert.equal(r.status, 1);
+      const c = check("data.projects_json");
+      assert.equal(c.status, "fail");
+      assert.match(c.message, /^Corrupt: ./);
+      assert.equal(c.remedy, `Back up and delete ${file}, then re-register your projects`);
+      assert.ok(!d.checks.some((x) => x.section.startsWith("Project: ")));
+    });
+    await swapped(file, '{"id":"demo"}', async () => {
+      const { row } = await report();
+      assert.deepEqual(row("data.projects_json"), ["fail", "Corrupt: not an array", `Back up and delete ${file}, then re-register your projects`]);
+    });
+  });
+
+  test("an unset credential variable fails the key row and the config's reference row", async () => {
+    const { r, row } = await report({ CONTRACT_EMBED_KEY: undefined });
+    assert.equal(r.status, 1);
+    assert.deepEqual(row("provider.key_present"), ["fail", "env var CONTRACT_EMBED_KEY not set (referenced in scrybe config)", 'Set the credential env reference or credentials for preset "fake" in config.json']);
+    assert.deepEqual(row("provider.auth"), ["skip", "Skipped: no API key", undefined]);
+    assert.deepEqual(row("provider.dimensions_match"), ["skip", "Skipped: no API key", undefined]);
+    assert.deepEqual(row("config.refs_resolve"), ["fail", "Unset env vars: fake: ${CONTRACT_EMBED_KEY}", `Set the missing env var(s) in ${join(w.data, ".env")}`]);
+  });
+
+  test("a ticket token naming an unset variable fails before any probe", async () => {
+    const file = join(w.data, "projects.json");
+    const list = JSON.parse(readFileSync(file, "utf8"));
+    list[0].sources.push({ source_id: "issues", source_config: { type: "ticket", provider: "gitlab", base_url: "http://127.0.0.1:9", project_id: "demo/x", token: "${DOCTOR_UNSET_TOKEN}" } });
+    await swapped(file, JSON.stringify(list, null, 2), async () => {
+      const { report: d, check, row } = await report({ DOCTOR_UNSET_TOKEN: undefined });
+      const resolve = check("ticket.demo.issues.token_resolve");
+      assert.deepEqual([resolve.section, resolve.title], ["Ticket Sources", "demo/issues (gitlab) — token"]);
+      assert.deepEqual(row("ticket.demo.issues.token_resolve"), ["fail", "Token references unset env var ${DOCTOR_UNSET_TOKEN}", `Export DOCTOR_UNSET_TOKEN in your shell or add DOCTOR_UNSET_TOKEN=<your-token> to ${join(w.data, ".env")}`]);
+      assert.deepEqual(resolve.data, { source_id: "issues", project_id: "demo", var: "DOCTOR_UNSET_TOKEN" });
+      assert.deepEqual(row("ticket.demo.issues.token_probe"), ["skip", "Skipped: token env var ${DOCTOR_UNSET_TOKEN} is not set", undefined]);
+      const ids = d.checks.map((c) => c.id);
+      assert.ok(ids.indexOf("ticket.demo.issues.token_resolve") > ids.indexOf("project.demo.issues.last_indexed"));
+      assert.ok(ids.indexOf("ticket.demo.issues.token_probe") < ids.indexOf("daemon.pidfile"));
+    });
+  });
+
+  test("a pidfile naming a dead process is reported stale", async () => {
+    const gone = spawn(process.execPath, ["-e", ""]);
+    await new Promise((r) => gone.on("exit", r));
+    const file = join(w.data, "daemon.pid");
+    writeFileSync(file, JSON.stringify({ pid: gone.pid, port: 1, startedAt: new Date().toISOString(), version: "0.0.0", dataDir: w.data, execPath: "x" }));
+    try {
+      const { row } = await report();
+      assert.deepEqual(row("daemon.pidfile"), ["warn", `Stale pidfile (PID ${gone.pid} is not alive)`, "Run `scrybe daemon start` to restart"]);
+      assert.deepEqual(row("daemon.http"), ["skip", "Skipped: stale pidfile", undefined]);
+      assert.deepEqual(row("daemon.running"), ["warn", "Pidfile present but DaemonClient could not connect", "Run `scrybe daemon restart`"]);
+    } finally {
+      rmSync(file, { force: true });
+    }
+  });
+
+  test("doctor leaves a stale pidfile where it is", { skip: BUILD === "rust" ? false : "today's build deletes it" }, async () => {
+    const file = join(w.data, "daemon.pid");
+    writeFileSync(file, JSON.stringify({ pid: 2147483000, port: 1 }));
+    try {
+      await report();
+      assert.ok(existsSync(file));
+    } finally {
+      rmSync(file, { force: true });
+    }
+  });
+
+  test("client configs are compared with the entry init writes", async () => {
+    const entry = { command: "npx", args: ["-y", "scrybe-cli@latest", "mcp"] };
+    writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { scrybe: entry } }));
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    writeFileSync(join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { scrybe: { command: "/usr/local/bin/scrybe", args: ["mcp"] } } }));
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".codex", "config.toml"), '[other]\nx = 1\n\n[mcp_servers.scrybe]\ncommand = "npx"\nargs = ["-y", "scrybe-cli@latest", "mcp"]\n');
+    try {
+      const { row, check } = await report();
+      assert.deepEqual(row("mcp.claude-code"), ["ok", "Entry present and up to date", undefined]);
+      assert.equal(check("mcp.claude-code").title, "Claude Code");
+      assert.deepEqual(row("mcp.cursor"), ["warn", 'Entry exists but differs from recommended: command="/usr/local/bin/scrybe"', "Run: scrybe init  (will offer to update)"]);
+      assert.deepEqual(row("mcp.codex"), ["ok", "Entry present and up to date", undefined]);
+      writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { other: entry } }));
+      assert.deepEqual((await report()).row("mcp.claude-code"), ["warn", `scrybe entry missing in ${join(home, ".claude.json")}`, "Run: scrybe init  (will merge the entry)"]);
+    } finally {
+      rmSync(join(home, ".claude.json"), { force: true });
+      rmSync(join(home, ".cursor"), { recursive: true, force: true });
+      rmSync(join(home, ".codex"), { recursive: true, force: true });
+    }
+    assert.deepEqual((await report()).row("mcp.claude-code"), ["warn", `${join(home, ".claude.json")} not found`, "Run: scrybe init  (wizard will offer to create it)"]);
+  });
+
+  test("an installed git hook is reported per code source", async () => {
+    const hook = join(w.repo, ".git", "hooks", "post-commit");
+    mkdirSync(join(w.repo, ".git", "hooks"), { recursive: true });
+    await swapped(hook, "#!/bin/sh\n# >>> scrybe >>>\nscrybe daemon refresh\n# <<< scrybe <<<\n", async () => {
+      const { row, check } = await report();
+      assert.deepEqual(row("daemon.hook.demo.primary"), ["ok", "Installed", undefined]);
+      assert.equal(check("daemon.hook.demo.primary").title, "Git hooks (demo/primary)");
+    });
+  });
+});

@@ -7,6 +7,7 @@ mod cli;
 mod collate;
 mod config;
 mod daemon_log;
+mod doctor;
 mod embed;
 mod embed_api;
 mod ephemeral;
@@ -123,6 +124,8 @@ enum Command {
     /// Show scrybe health (daemon + all projects)
     #[command(visible_alias = "ps")]
     Status(status::StatusArgs),
+    /// Diagnose scrybe configuration and data integrity
+    Doctor(doctor::DoctorArgs),
     /// Manage the background scrybe daemon
     Daemon {
         #[command(subcommand)]
@@ -300,6 +303,8 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
     // Before anything writes state, so the TypeScript build reads a fresh dir as current.
     if schema::ensure_starter(&config::data_dir()) {
         starter::ensure_config(&config::data_dir());
+        // Today's start-up migrations leave the tag database in place on a fresh dir.
+        let _ = branches::open_rw(&config::data_dir().join("branch-tags.db"));
     }
     let store = Store::new(config::Settings::from_env());
     let Some(cli) = cli else {
@@ -329,6 +334,7 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::DropEphemeral(args) => cli::drop_ephemeral(store, args).await,
         Command::Gc(args) => ops::gc(store, args).await,
         Command::Status(args) => status::status(store, args).await,
+        Command::Doctor(args) => Box::pin(doctor::doctor(store, args)).await,
         Command::Ignore { action } => ops::ignore(action),
         Command::Daemon { action } => ops::daemon(store, action).await,
         Command::Search(SearchArgs { kind: Some(SearchKind::Code { query, project_id, branch, .. }), .. }) => {

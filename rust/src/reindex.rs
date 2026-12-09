@@ -40,14 +40,14 @@ pub struct IndexArgs {
 }
 
 /// `formatIndexResult`.
-fn format_result(chunks: u64, reindexed: u64, removed: u64) -> String {
+pub(crate) fn format_result(chunks: u64, reindexed: u64, removed: u64) -> String {
     if removed > 0 && chunks == 0 && reindexed == 0 {
         return format!("{removed} file(s) removed from index. Run 'scrybe gc' to reclaim disk space.");
     }
     format!("{chunks} chunks indexed, {reindexed} files reindexed, {removed} files removed")
 }
 
-fn counts(r: &Value) -> (u64, u64, u64) {
+pub(crate) fn counts(r: &Value) -> (u64, u64, u64) {
     let n = |k: &str| r[k].as_u64().unwrap_or(0);
     (n("chunks_prepared"), n("files_reindexed"), n("files_removed"))
 }
@@ -61,7 +61,7 @@ fn options(a: &IndexArgs) -> Options {
 }
 
 /// The `onScanProgress` and `onEmbedProgress` lines the in-process paths rewrite in place.
-fn progress_line(lead: String) -> Option<ProgressSink> {
+pub(crate) fn progress_line(lead: String) -> Option<ProgressSink> {
     Some(ProgressSink(Arc::new(move |p| {
         match p {
             Progress::Scan(n) => print!("\r{lead}Scanning... {n} files"),

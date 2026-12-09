@@ -52,7 +52,7 @@ fn ticket_config(config: &Value) -> TicketConfig {
 }
 
 /// `validateToken`: GitHub and Forgejo have their own checks, every other provider is read as GitLab.
-async fn validate_token(config: &Value, in_server: bool) -> Result<()> {
+pub(crate) async fn validate_token(config: &Value, in_server: bool) -> Result<()> {
     if config["type"] != "ticket" {
         return Ok(());
     }
