@@ -197,6 +197,34 @@ jobs:
           echo "$OUT" | grep -q "args.ts" || { echo "search did not find args.ts"; exit 1; }
           find "$SCRYBE_DATA_DIR/models" -type f | sort
 
+      - name: Index a shared folder for the cross-system vector comparison
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRYBE_NO_AUTO_DAEMON: "1"
+        run: |
+          T="$RUNNER_TEMP"; W="$GITHUB_WORKSPACE"
+          [ "$RUNNER_OS" = "Windows" ] && { T="$(cygpath -m "$T")"; W="$(cygpath -m "$W")"; }
+          # Reuses the model the smoke test downloaded.
+          export SCRYBE_DATA_DIR="$T/smoke-data"
+          R="$T/vec-repo"
+          mkdir -p "$R"
+          cp -r "$W/src/plugins" "$W/docs" "$R/"
+          git -C "$R" init -q
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
+          unset ORT_DYLIB_PATH
+          "$B/scrybe-rs$EXT" project add --id vec
+          "$B/scrybe-rs$EXT" source add -P vec -S primary --type code --root "$R"
+          mkdir -p "$T/vectors"
+          cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/vectors/"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vectors-${{ matrix.name }}
+          path: ${{ runner.temp }}/vectors
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Contract suite against the unpacked copy
         # A container counts as one to the build, which then starts no server of its own; Linux runs it in the next job.
         if: matrix.container == ''
@@ -248,6 +276,33 @@ jobs:
           export SCRYBE_CONTRACT_CLI="[\"$B/scrybe-rs\"]"
           export SCRYBE_CONTRACT_RELAY="[\"$B/scrybe-relay\"]"
           node --test --test-reporter=spec contract/contract.test.mjs
+
+  vectors:
+    # Same folder, same model, every system: how far apart are the stored vectors?
+    needs: package
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: vectors-*
+          path: ${{ runner.temp }}/vectors
+
+      - name: Compare stored vectors across systems
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --no-save --no-audit --no-fund @lancedb/lancedb@0.37.1 > /dev/null
+          node "$GITHUB_WORKSPACE/rust/ci/vector-compare.mjs" "$RUNNER_TEMP/vectors" | tee -a "$GITHUB_STEP_SUMMARY"
 
   npm-packages:
     # The npm packages: `scrybe-cli` with its launcher, and one package per platform from the archives above.
