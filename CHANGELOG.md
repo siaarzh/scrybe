@@ -7,10 +7,6 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ## [Unreleased]
 
-### Security
-
-- On Linux, the daemon no longer inherits every environment variable of the process that started it, only what scrybe and its runtime need plus the variables your config references as `${VAR}`; add others with the new `SCRYBE_DAEMON_ENV_PASSTHROUGH`. A running daemon doesn't pick up a variable you reference for the first time unless its name starts with `SCRYBE_`: list it in `SCRYBE_DAEMON_ENV_PASSTHROUGH` or `<DATA_DIR>/.env`, or rename it, then run `scrybe daemon stop`; `scrybe source add` and `scrybe source update` warn when this applies. Its environment values also no longer appear in `systemctl --user show` or `cat`, except in one fallback `docs/daemon.md` describes.
-
 ### Added
 
 - `status` reports index coverage for each source and branch: complete, stale, building with percent, paused with reason, interrupted, or not indexed.
@@ -33,9 +29,34 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ### Fixed
 
-- Jobs left `running` or `queued` by a daemon that died are now closed whenever a daemon starts (`interrupted`, or `cancelled` for removed projects), except on a data dir that can't be locked, where another daemon might still own them. A job running at that moment in a separate CLI or MCP process that works without the daemon shows as `interrupted` until it finishes. Before, this cleanup ran only once, on upgrade, so stale jobs piled up in `list_jobs` and `queue_status`.
 - A full rebuild of one branch no longer removes search results from the other indexed branches of that source, such as pinned branches.
 - A full build that dies part-way is no longer marked up to date on the next git-fetch poll; the branch is queued for another run, which finishes what the dead one left.
+
+---
+
+## [0.55.0] — 2026-12-07
+
+### Added
+
+- Forgejo and Gitea issues can be indexed as a ticket source: `--provider forgejo` with the instance URL and `owner/repo`. Issues, comments, labels, milestone and assignees are indexed, and later runs fetch only what changed.
+
+---
+
+## [0.54.2] — 2026-12-04
+
+Re-release of 0.54.1, which never reached npm: that publish failed and no package was produced. The code is identical to 0.54.1 — see the 0.54.1 entry in `CHANGELOG.md` for what it contains. If you are on 0.54.0, install 0.54.2 to pick it up.
+
+---
+
+## [0.54.1] — 2026-11-26
+
+### Security
+
+- On Linux, the daemon no longer inherits every environment variable of the process that started it, only what scrybe and its runtime need plus the variables your config references as `${VAR}`; add others with the new `SCRYBE_DAEMON_ENV_PASSTHROUGH`. A running daemon doesn't pick up a variable you reference for the first time unless its name starts with `SCRYBE_`: list it in `SCRYBE_DAEMON_ENV_PASSTHROUGH` or `<DATA_DIR>/.env`, or rename it, then run `scrybe daemon stop`; `scrybe source add` and `scrybe source update` warn when this applies. Its environment values also no longer appear in `systemctl --user show` or `cat`, except in one fallback `docs/daemon.md` describes.
+
+### Fixed
+
+- Jobs left `running` or `queued` by a daemon that died are now closed whenever a daemon starts (`interrupted`, or `cancelled` for removed projects), except on a data dir that can't be locked, where another daemon might still own them. A job running at that moment in a separate CLI or MCP process that works without the daemon shows as `interrupted` until it finishes. Before, this cleanup ran only once, on upgrade, so stale jobs piled up in `list_jobs` and `queue_status`.
 
 ---
 
@@ -72,52 +93,16 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ---
 
-## [0.53.0] — 2026-09-30
-
-### Added
-
-- Custom embedding presets accept `encoding_format: "float"`, for OpenAI-compatible servers that return plain number arrays instead of base64. It's `--encoding-format float` when creating a preset from the CLI, and an encoding field on the MCP setup tools. Custom setup now probes the dimensions and float output itself, so you don't have to guess them.
-
-### Fixed
-
-- A search across several sources that share an embedding setup now embeds the query once, not once per source.
-- `status` and `doctor` report the embedding preset each project is actually assigned. A missing credential variable no longer hides the model details, and it's reported separately from a malformed configuration.
-- Provider validation requests the same encoding the runtime uses. A bad float reply now reports an encoding error instead of suggesting the wrong dimensions. Migrating a legacy custom endpoint selects float output.
-- Adding a preset under a name that already exists is rejected, instead of silently dropping that preset's hand-written settings.
-
----
-
-## [0.52.0] — 2026-09-24
-
-### Added
-
-- **MCP over HTTP.** The daemon can serve the standard MCP Streamable HTTP transport at `/mcp`, so a client in a container or on another machine can connect without spawning the stdio server. It is off by default: set `SCRYBE_DAEMON_MCP_HTTP=1` (or `true`). Requests are stateless. Every tool available over stdio is exposed and there is no authentication, so put an authenticating reverse proxy in front of anything beyond the local machine. See [mcp-reference.md](docs/mcp-reference.md#mcp-over-http).
-- `SCRYBE_DAEMON_ALLOWED_HOSTS` lets a reverse proxy that forwards its own hostname reach the daemon.
-
-### Security
-
-- The daemon now refuses requests addressed to unexpected host names, any non-GET request from a web page, and any request whose answer a web page could read. Allowed host names are `localhost`, `127.0.0.1` and anything in `SCRYBE_DAEMON_ALLOWED_HOSTS`. Everything else gets `403`. Upgrading is recommended.
-
----
-
-## [0.51.1] — 2026-08-27
-
-### Fixed
-
-- On Windows, Hyper-V and WSL reserve blocks of TCP ports at boot, and the daemon's usual port can land inside one. It used to refuse to start, with a bare `listen EACCES` and nothing to explain it. It now binds another port and records why it moved, and `doctor` warns when a port it wants has been reserved. Setting `SCRYBE_DAEMON_PORT` still pins the port exactly, so a reserved value there fails rather than falling back, but the message now names the cause.
-
----
-
 ## Older releases
 
-For releases v0.51.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
+For releases v0.53.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
 
 ---
 
-[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.54.0...HEAD
+[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/siaarzh/scrybe/compare/v0.54.2...v0.55.0
+[0.54.2]: https://github.com/siaarzh/scrybe/compare/v0.54.1...v0.54.2
+[0.54.1]: https://github.com/siaarzh/scrybe/compare/v0.54.0...v0.54.1
 [0.54.0]: https://github.com/siaarzh/scrybe/compare/v0.53.2...v0.54.0
 [0.53.2]: https://github.com/siaarzh/scrybe/compare/v0.53.1...v0.53.2
 [0.53.1]: https://github.com/siaarzh/scrybe/compare/v0.53.0...v0.53.1
-[0.53.0]: https://github.com/siaarzh/scrybe/compare/v0.52.0...v0.53.0
-[0.52.0]: https://github.com/siaarzh/scrybe/compare/v0.51.1...v0.52.0
-[0.51.1]: https://github.com/siaarzh/scrybe/compare/v0.51.0...v0.51.1

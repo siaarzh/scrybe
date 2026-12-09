@@ -794,6 +794,7 @@ export async function runDoctor(): Promise<DoctorReport> {
     if (ticketSources.length > 0) {
       const { validateGitlabToken } = await import("../plugins/gitlab-issues.js");
       const { validateGithubToken } = await import("../plugins/github-issues.js");
+      const { validateForgejoToken } = await import("../plugins/forgejo-issues.js");
 
       for (const { project, source } of ticketSources) {
         const cfg = source.source_config as Extract<typeof source.source_config, { type: "ticket" }>;
@@ -845,6 +846,8 @@ export async function runDoctor(): Promise<DoctorReport> {
         try {
           if (provider === "github") {
             await validateGithubToken(cfg);
+          } else if (provider === "forgejo") {
+            await validateForgejoToken(cfg);
           } else {
             await validateGitlabToken(cfg);
           }
@@ -863,6 +866,8 @@ export async function runDoctor(): Promise<DoctorReport> {
             e?.message ?? String(e),
             provider === "github"
               ? `Ensure GITHUB token has Issues: Read-only and Metadata: Read-only (fine-grained) or repo/public_repo (classic PAT) scopes`
+              : provider === "forgejo"
+              ? `Ensure the Forgejo token has read:issue and read:repository scopes`
               : `Ensure GITLAB token has read_api scope and is not expired`,
             { source_id: source.source_id, project_id: project.id, provider },
           ));
