@@ -12,7 +12,10 @@ beforeEach(() => {
   vi.resetModules();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Windows refuses to delete branch-tags.db while the handle is open.
+  const { closeDB } = await import("../src/branch-state.js");
+  closeDB();
   rmSync(dataDir, { recursive: true, force: true });
   delete process.env["SCRYBE_DATA_DIR"];
   delete process.env["SCRYBE_VLLM_API_KEY"];

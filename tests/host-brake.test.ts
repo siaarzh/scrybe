@@ -253,7 +253,7 @@ describe("hwmon temperature", () => {
     for (const [f, v] of Object.entries(temps)) writeFileSync(join(root, dir, f), v);
   };
 
-  it("takes the hottest reading of CPU-like sensors and ignores the rest", () => {
+  it.skipIf(process.platform !== "linux")("takes the hottest reading of CPU-like sensors and ignores the rest", () => {
     const root = mkdtempSync(join(tmpdir(), "hwmon-"));
     sensor(root, "hwmon0", "coretemp", { temp1_input: "62000\n", temp2_input: "71000\n" });
     sensor(root, "hwmon1", "nvme", { temp1_input: "90000\n" });
