@@ -6996,9 +6996,11 @@ describe("work a restart cut off", () => {
   });
 
   test("what the server starts by itself is recorded too", async () => {
-    const before = db((d) => d.prepare("SELECT COUNT(*) AS n FROM jobs").get().n);
+    const last = db((d) => d.prepare("SELECT COALESCE(MAX(rowid), 0) AS n FROM jobs").get().n);
     change(7);
-    const own = await until(() => { const r = db((d) => d.prepare("SELECT * FROM jobs ORDER BY queued_at DESC, rowid DESC LIMIT 1").get()); return db((d) => d.prepare("SELECT COUNT(*) AS n FROM jobs").get().n) > before && r; }, 30_000, "the watcher's job");
+    // Another job can land after the watcher's on a slow machine, so look for the watcher's own row.
+    const fresh = () => db((d) => d.prepare("SELECT * FROM jobs WHERE rowid > ? ORDER BY rowid").all(last)).map((r) => ({ ...r }));
+    const own = await until(() => fresh().find((r) => r.source_id === null), 30_000, "the watcher's job").catch(() => assert.fail(`no project-wide job among ${JSON.stringify(fresh().map((r) => [r.origin, r.source_id, r.mode, r.type]))}`));
     assert.deepEqual([own.origin, own.source_id, own.mode, own.type], ["daemon", null, "incremental", "reindex"]);
     assert.equal((await ended(own.job_id)).status, "done");
   });
