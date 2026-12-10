@@ -136,7 +136,8 @@
     ["-I, --incremental", false, "Incremental reindex (default)"],
     ["--branch <name>", false, "Branch name to index (default: current HEAD for code sources)"],
     ["--content-ref <ref>", false, "Git ref to read content from (e.g. 'origin/dev'). When set, content is read from this ref while --branch remains the stored label. Defaults to --branch."],
-    ["--detach", false, "Submit to daemon and return immediately (prints job_id, no progress stream)"]]},
+    ["--detach", false, "Submit to daemon and return immediately (prints job_id, no progress stream)"],
+    ["--no-brake", false, "Do not pause this run or cap its threads when the machine is busy, low on memory or hot (SCRYBE_HOST_BRAKE=0 does this for every run)"]]},
   {"name": "gc", "about": "Remove orphan chunks not referenced by any indexed branch", "action": true, "after": "Examples:\n  scrybe gc --dry-run\n  scrybe gc",
    "options": [
     ["-P, --project-id <id>", false, "Limit GC to a specific project (default: all projects)"],

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
@@ -3509,7 +3509,7 @@ describe("updating and inspecting a tracker source", () => {
 
   test("a tracker source lists '*' as its branch and has no private ignore rules to set", async () => {
     const listed = (await c.call("list_branches", { project_id: "demo" })).value;
-    assert.deepEqual(listed, [{ source_id: "primary", branches: [] }, { source_id: "issues", branches: ["*"] }]);
+    assert.deepEqual(listed, [{ source_id: "primary", branches: [], full_build_incomplete: [] }, { source_id: "issues", branches: ["*"], full_build_incomplete: [] }]);
     const path = join(w.data, "ignores", "demo", "issues.gitignore");
     refusedAs(await c.call("set_private_ignore", { project_id: "demo", source_id: "issues", content: "x\n" }), INTERNAL);
     assert.ok(!existsSync(path));
@@ -6862,7 +6862,7 @@ describe("work a restart cut off", () => {
   };
   const change = (n) => writeFileSync(join(w.repo, "src/changing.ts"), `export function changing${n}() { return ${n}; }\n`);
 
-  before(async () => { w = await makeWorld({ serverEnv: { SCRYBE_HOST_BRAKE: "0" } }); await w.cli("projects"); await w.index("--full"); });
+  before(async () => { w = await makeWorld(); await w.cli("projects"); await w.index("--full"); });
   after(async () => { free(); await w.stop(); });
 
   test("runs again when the next server starts, once for each piece of work", async () => {
@@ -6971,5 +6971,99 @@ describe("work a restart cut off", () => {
     const own = await until(() => { const r = db((d) => d.prepare("SELECT * FROM jobs ORDER BY queued_at DESC, rowid DESC LIMIT 1").get()); return db((d) => d.prepare("SELECT COUNT(*) AS n FROM jobs").get().n) > before && r; }, 30_000, "the watcher's job");
     assert.deepEqual([own.origin, own.source_id, own.mode, own.type], ["daemon", null, "incremental", "reindex"]);
     assert.equal((await ended(own.job_id)).status, "done");
+  });
+});
+
+describe("the indexing brake", () => {
+  let w, c, base, signals;
+  const GB = 1024 ** 3;
+  // Stands in for the machine: plenty of memory and a cool CPU, unless a test says otherwise.
+  const machine = (r = {}) => writeFileSync(signals, JSON.stringify({ freeBytes: 64 * GB, tempC: 40, rssBytes: 1e8, uptimeMs: 0, ...r }));
+  const kick = async (body = {}) => (await (await fetch(`${base}/kick`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: "demo", sourceId: "primary", branch: "side", mode: "full", ...body }) })).json()).jobs[0].jobId;
+  const status = async (id) => (await c.call("reindex_status", { job_id: id })).value;
+  const reaches = (id, want) => until(async () => { const s = await status(id); return s.status === want && s; }, 60_000, `job ${id} to be ${want}`);
+  const row = (id) => {
+    const d = new DatabaseSync(join(w.data, "branch-tags.db"), { readOnly: true });
+    try { return { ...d.prepare("SELECT status, pause_reason, paused_at, error_message, finished_at FROM jobs WHERE job_id=?").get(id) }; } finally { d.close(); }
+  };
+
+  before(async () => {
+    signals = join(mkdtempSync(join(tmpdir(), "scrybe-brake-")), "signals.json");
+    machine();
+    w = await makeWorld({ serverEnv: { SCRYBE_HOST_BRAKE: "1", SCRYBE_HOST_BRAKE_TEST_SIGNALS: signals } });
+    await w.cli("projects");
+    await w.index("--full");
+    ({ c, base } = await startedServer(w));
+  });
+  after(async () => { await w.stop(); rmSync(dirname(signals), { recursive: true, force: true }); });
+
+  test("a hot machine pauses a job, which goes on by itself once it has cooled", async () => {
+    const asked = w.fake.log.length;
+    machine({ tempC: 85 });
+    const id = await kick({ priority: "on_demand" });
+    const paused = await reaches(id, "paused");
+    assert.equal(paused.pause_reason, "heat");
+    assert.equal(typeof paused.paused_at, "number");
+    assert.equal(paused.tasks[0].status, "running");
+    assert.deepEqual([row(id).status, row(id).pause_reason, row(id).paused_at], ["paused", "heat", paused.paused_at]);
+    assert.deepEqual((await c.call("queue_status", {})).value.running.map((j) => [j.job_id, j.status, j.pause_reason]), [[id, "paused", "heat"]]);
+    const { coverage } = (await c.call("status", {})).value;
+    const side = coverage.find((e) => e.branch === "side");
+    assert.deepEqual([side.state, side.pause_reason, side.job_id], ["paused", "heat", id]);
+    assert.equal(w.fake.log.length, asked, "nothing was sent to the embedder");
+    machine({ tempC: 70 });
+    const done = await reaches(id, "done");
+    assert.deepEqual([done.pause_reason, done.paused_at], [null, null]);
+    assert.ok(done.finished_at - paused.paused_at >= 30_000, "a pause lasts half a minute at least");
+    assert.deepEqual([row(id).status, row(id).pause_reason, row(id).paused_at], ["done", null, null]);
+  });
+
+  test("a paused job can be cancelled, and a run without the brake is never paused", async () => {
+    machine({ freeBytes: GB });
+    const id = await kick();
+    assert.equal((await reaches(id, "paused")).pause_reason, "memory");
+    await c.call("cancel_reindex", { job_id: id });
+    await reaches(id, "cancelled");
+    assert.deepEqual([row(id).status, row(id).pause_reason], ["cancelled", null]);
+    const r = await w.cliLive("index", "-P", "demo", "-S", "primary", "--full", "--branch", "side", "--no-brake");
+    assert.equal(r.status, 0, r.stderr);
+    const jobs = (await c.call("list_jobs", {})).value.jobs;
+    const free = jobs.find((j) => j.brake === false);
+    assert.deepEqual([free.status, free.priority], ["done", "on_demand"]);
+    machine();
+  });
+
+  test("a server that stops leaves a paused job for the next one", async () => {
+    machine({ freeBytes: GB });
+    const id = await kick();
+    await reaches(id, "paused");
+    const pid = w.pidfile().pid;
+    await w.cliLive("daemon", "stop");
+    await until(() => w.pidfile()?.pid !== pid, 20_000, "the server to leave");
+    assert.ok(["paused", "interrupted"].includes(row(id).status), row(id).status);
+    machine();
+    ({ c, base } = await startedServer(w));
+    const [again] = w.logged("jobs.reconciled").at(-1).detail.requeuedJobIds;
+    assert.equal(row(id).status, "interrupted");
+    await reaches(again, "done");
+  });
+
+  test("a job whose server holds too much memory is set aside for the next server", async () => {
+    machine({ rssBytes: 2400 * 1024 ** 2, uptimeMs: 599_000 });
+    await reaches(await kick(), "done");
+    machine({ rssBytes: 2400 * 1024 ** 2, uptimeMs: 600_000 });
+    const id = await kick();
+    const aside = await reaches(id, "deferred_memory");
+    assert.equal(aside.finished_at, null);
+    assert.deepEqual(row(id), { status: "deferred_memory", pause_reason: null, paused_at: null, error_message: "deferred: daemon memory is high", finished_at: null });
+    const said = w.logged("job.deferred").at(-1);
+    assert.deepEqual([said.level, said.projectId, said.sourceId, said.branch, said.detail], ["warn", "demo", "primary", "side", { jobId: id, reason: "memory" }]);
+    await until(() => w.idleQueue(), 10_000, "its place in the queue to be free");
+    assert.ok(!w.logged("job.completed").concat(w.logged("job.failed"), w.logged("job.cancelled")).some((e) => e.detail.jobId === id), "it hasn't ended");
+    machine();
+    await w.killServer();
+    ({ c, base } = await startedServer(w));
+    const [again] = w.logged("jobs.reconciled").at(-1).detail.requeuedJobIds;
+    await reaches(again, "done");
   });
 });

@@ -1,6 +1,7 @@
 //! scrybe-rs: an unfinished Rust port of scrybe. Search over existing scrybe data.
 mod autogc;
 mod vecindex;
+mod brake;
 mod branches;
 mod chunk;
 mod cli;
@@ -17,6 +18,7 @@ mod forgejo_issues;
 mod github_issues;
 mod gitlab_issues;
 mod http;
+mod host;
 mod index;
 mod index_ticket;
 mod jobs;

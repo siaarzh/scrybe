@@ -37,6 +37,9 @@ pub struct IndexArgs {
     /// Submit to the server and return at once, printing the job id
     #[arg(long)]
     detach: bool,
+    /// Don't pause this run or cap its threads when the machine is busy, low on memory or hot
+    #[arg(long = "no-brake")]
+    no_brake: bool,
 }
 
 /// `formatIndexResult`.
@@ -87,6 +90,9 @@ async fn via_server(port: u16, a: &IndexArgs, project: &str, source: Option<&str
         body.insert("contentRef".into(), json!(c));
     }
     body.insert("priority".into(), json!("on_demand"));
+    if a.no_brake {
+        body.insert("brake".into(), json!(false));
+    }
     let sent = post(port, "/kick", &Value::Object(body)).await?;
     let Some(job) = sent["jobs"].get(0).filter(|j| j.is_object()) else { anyhow::bail!("Daemon returned no job") };
     let id = job["jobId"].as_str().unwrap_or("").to_string();

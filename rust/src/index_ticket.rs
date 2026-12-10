@@ -114,8 +114,8 @@ struct Run<'a> {
 impl Run<'_> {
     async fn embed(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         match &mut self.halving {
-            Some(session) => embed_api::embed_batched(&self.embedding, &texts, self.delay_ms, session).await,
-            None => embed::embed_passages(&self.embedding.model, &self.embedding.passage_prefix, texts, self.max_chars, self.batch_size, self.options.download_progress()).await,
+            Some(session) => embed_api::embed_batched(&self.embedding, &texts, self.delay_ms, session, self.options).await,
+            None => embed::embed_passages(&self.embedding.model, &self.embedding.passage_prefix, texts, self.max_chars, self.batch_size, self.options).await,
         }
     }
 

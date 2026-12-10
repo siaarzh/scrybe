@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-pub const VERSION: &str = "0.55.0-rs.1";
+pub const VERSION: &str = "0.56.0-rs.1";
 
 pub fn data_dir() -> PathBuf {
     if let Ok(d) = env::var("SCRYBE_DATA_DIR") {

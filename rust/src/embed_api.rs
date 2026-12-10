@@ -1,6 +1,7 @@
 //! OpenAI-compatible embedding client. Mirrors `src/embedder.ts`, `src/embed-batch-state.ts`, and the
 //! request and retry behaviour of the openai package underneath them.
 use crate::config::data_dir;
+use crate::index::Options;
 use crate::jsstr::{env_int, js_len, js_slice, js_trim, parse_json};
 use crate::registry::EmbedConfig;
 use crate::rerank::js_parse_float;
@@ -216,13 +217,14 @@ async fn with_halving(cfg: &EmbedConfig, texts: &[String], session: &mut Halving
 }
 
 /// The API branch of `embedBatched`.
-pub async fn embed_batched(cfg: &EmbedConfig, texts: &[String], delay_ms: u64, session: &mut Halving) -> Result<Vec<Vec<f32>>> {
+pub async fn embed_batched(cfg: &EmbedConfig, texts: &[String], delay_ms: u64, session: &mut Halving, options: &Options) -> Result<Vec<Vec<f32>>> {
     let mut out = Vec::with_capacity(texts.len());
     let mut i = 0;
     while i < texts.len() {
         if i > 0 && delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
+        options.turn().await?;
         let end = (i + session.effective.max(1)).min(texts.len());
         out.extend(with_halving(cfg, &texts[i..end], session).await?);
         i = end;

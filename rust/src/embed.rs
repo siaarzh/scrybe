@@ -1,11 +1,13 @@
 //! Local query embedding. Same ONNX file and pooling as `src/local-embedder.ts`.
 use crate::config::data_dir;
+use crate::index::Options;
 use crate::jsstr::{js_len, js_slice};
 use anyhow::{anyhow, Result};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
@@ -15,7 +17,10 @@ const MAX_CHARS_PER_TOKEN: usize = 64;
 pub struct Embedder {
     tokenizer: Tokenizer,
     pad_id: i64,
-    session: Mutex<Session>,
+    /// None only after a failed reload; the next use tries again.
+    session: Mutex<Option<Session>>,
+    onnx: std::path::PathBuf,
+    threads: AtomicUsize,
     wants_token_type_ids: bool,
     shrink_arena: bool,
 }
@@ -99,6 +104,33 @@ fn pad_token(config: &str) -> Option<String> {
     })
 }
 
+fn open_session(onnx: &std::path::Path, threads: usize) -> Result<Session> {
+    let mut builder = Session::builder(ort_env()?).map_err(|e| anyhow!("onnx: {e}"))?;
+    builder = builder.with_intra_threads(threads).map_err(|e| anyhow!("onnx: {e}"))?;
+    if std::env::var("SCRYBE_ORT_MEM_PATTERN").as_deref() == Ok("0") {
+        builder = builder.with_memory_pattern(false).map_err(|e| anyhow!("onnx: {e}"))?;
+    }
+    builder = match std::env::var("SCRYBE_ORT_OPT").as_deref() {
+        Ok("0") => builder.with_optimization_level(GraphOptimizationLevel::Disable),
+        Ok("1") => builder.with_optimization_level(GraphOptimizationLevel::Level1),
+        Ok("2") => builder.with_optimization_level(GraphOptimizationLevel::Level2),
+        Ok("3") => builder.with_optimization_level(GraphOptimizationLevel::Level3),
+        _ => Ok(builder),
+    }
+    .map_err(|e| anyhow!("onnx: {e}"))?;
+    for kv in std::env::var("SCRYBE_ORT_CONFIG").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = kv.split_once('=') {
+            builder = builder.with_config_entry(k, v).map_err(|e| anyhow!("onnx: {e}"))?;
+        }
+    }
+    // The arena keeps a job's peak buffers for the life of the process; without it they go
+    // back to malloc and the trim after each pass returns them. Same vectors either way.
+    if !arena_mode().0 {
+        builder = builder.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()]).map_err(|e| anyhow!("onnx: {e}"))?;
+    }
+    builder.commit_from_file(onnx).map_err(|e| anyhow!("onnx: {e}"))
+}
+
 impl Embedder {
     /// transformers.js adds special tokens and then cuts at the limit, so a long text loses its end
     /// marker. Hugging Face's own truncation would keep it, and the vector would differ.
@@ -109,11 +141,31 @@ impl Embedder {
         Ok(ids)
     }
 
-    fn load(model: &str) -> Result<Self> {
-        Self::load_from(&models_dir().join(model))
+    fn load(model: &str, threads: usize) -> Result<Self> {
+        Self::load_from(&models_dir().join(model), threads)
     }
 
-    fn load_from(dir: &std::path::Path) -> Result<Self> {
+    /// Loads the model again at another thread count. The old one goes first, so there are never two in memory; a
+    /// search meanwhile waits for the new one.
+    fn set_threads(&self, threads: usize) -> Result<()> {
+        if self.threads.load(Ordering::SeqCst) == threads {
+            return Ok(());
+        }
+        let mut session = self.session.lock().unwrap();
+        self.threads.store(threads, Ordering::SeqCst);
+        *session = None;
+        release_free_memory();
+        self.open(&mut session).map(|_| ())
+    }
+
+    fn open<'a>(&self, session: &'a mut Option<Session>) -> Result<&'a mut Session> {
+        if session.is_none() {
+            *session = Some(open_session(&self.onnx, self.threads.load(Ordering::SeqCst))?);
+        }
+        session.as_mut().ok_or_else(|| anyhow!("onnx: no session"))
+    }
+
+    fn load_from(dir: &std::path::Path, threads: usize) -> Result<Self> {
         let onnx = dir.join("onnx").join("model_quantized.onnx");
         if !onnx.exists() {
             anyhow::bail!("embedding model not found at {}", onnx.display());
@@ -121,33 +173,9 @@ impl Embedder {
         let tokenizer = load_tokenizer(&dir.join("tokenizer.json"))?;
         let config = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap_or_default();
         let pad_id = pad_token(&config).and_then(|t| tokenizer.token_to_id(&t)).or_else(|| tokenizer.token_to_id("<pad>")).unwrap_or(1) as i64;
-        let mut builder = Session::builder(ort_env()?).map_err(|e| anyhow!("onnx: {e}"))?;
-        builder = builder.with_intra_threads(thread_count()).map_err(|e| anyhow!("onnx: {e}"))?;
-        if std::env::var("SCRYBE_ORT_MEM_PATTERN").as_deref() == Ok("0") {
-            builder = builder.with_memory_pattern(false).map_err(|e| anyhow!("onnx: {e}"))?;
-        }
-        builder = match std::env::var("SCRYBE_ORT_OPT").as_deref() {
-            Ok("0") => builder.with_optimization_level(GraphOptimizationLevel::Disable),
-            Ok("1") => builder.with_optimization_level(GraphOptimizationLevel::Level1),
-            Ok("2") => builder.with_optimization_level(GraphOptimizationLevel::Level2),
-            Ok("3") => builder.with_optimization_level(GraphOptimizationLevel::Level3),
-            _ => Ok(builder),
-        }
-        .map_err(|e| anyhow!("onnx: {e}"))?;
-        for kv in std::env::var("SCRYBE_ORT_CONFIG").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
-            if let Some((k, v)) = kv.split_once('=') {
-                builder = builder.with_config_entry(k, v).map_err(|e| anyhow!("onnx: {e}"))?;
-            }
-        }
-        // The arena keeps a job's peak buffers for the life of the process; without it they go
-        // back to malloc and the trim after each pass returns them. Same vectors either way.
-        let (arena, shrink_arena) = arena_mode();
-        if !arena {
-            builder = builder.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()]).map_err(|e| anyhow!("onnx: {e}"))?;
-        }
-        let session = builder.commit_from_file(&onnx).map_err(|e| anyhow!("onnx: {e}"))?;
+        let session = open_session(&onnx, threads)?;
         let wants_token_type_ids = session.inputs().iter().any(|i| i.name() == "token_type_ids");
-        Ok(Embedder { tokenizer, pad_id, session: Mutex::new(session), wants_token_type_ids, shrink_arena })
+        Ok(Embedder { tokenizer, pad_id, session: Mutex::new(Some(session)), onnx, threads: AtomicUsize::new(threads), wants_token_type_ids, shrink_arena: arena_mode().1 })
     }
 
     /// Mean pooling over the attention mask, then L2 normalize.
@@ -163,7 +191,8 @@ impl Embedder {
         if self.wants_token_type_ids {
             inputs.push(("token_type_ids", Tensor::from_array(([1usize, n], vec![0i64; n]))?.into_dyn()));
         }
-        let mut session = self.session.lock().unwrap();
+        let mut held = self.session.lock().unwrap();
+        let session = self.open(&mut held)?;
         let outputs = session.run(inputs).map_err(|e| anyhow!("onnx: {e}"))?;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("onnx: {e}"))?;
         let dim = *shape.last().ok_or_else(|| anyhow!("onnx: empty output shape"))? as usize;
@@ -205,7 +234,8 @@ impl Embedder {
         if self.wants_token_type_ids {
             inputs.push(("token_type_ids", Tensor::from_array(([rows, n], vec![0i64; rows * n]))?.into_dyn()));
         }
-        let mut session = self.session.lock().unwrap();
+        let mut held = self.session.lock().unwrap();
+        let session = self.open(&mut held)?;
         let shrink_opts = if last && self.shrink_arena {
             let mut o = ort::session::RunOptions::new().map_err(|e| anyhow!("onnx: {e}"))?;
             o.set("memory.enable_memory_arena_shrinkage", "cpu:0").map_err(|e| anyhow!("onnx: {e}"))?;
@@ -449,11 +479,14 @@ fn classify_load_error(msg: &str) -> String {
 }
 
 /// `embedLocalBatched`.
-pub async fn embed_passages(model: &str, prefix: &str, texts: Vec<String>, max_chars: usize, batch_size: usize, download: Option<DownloadProgress>) -> Result<Vec<Vec<f32>>> {
-    ensure_model(model, download).await?;
-    let (model, prefix) = (model.to_string(), prefix.to_string());
+pub async fn embed_passages(model: &str, prefix: &str, texts: Vec<String>, max_chars: usize, batch_size: usize, options: &Options) -> Result<Vec<Vec<f32>>> {
+    // Before the model takes any memory.
+    let mut turn = Some(options.turn().await?);
+    ensure_model(model, options.download_progress()).await?;
+    let (model, prefix, options, rt) = (model.to_string(), prefix.to_string(), options.clone(), tokio::runtime::Handle::current());
     tokio::task::spawn_blocking(move || {
-        let e = embedder(&model).map_err(|e| anyhow!("{}", classify_load_error(&format!("{e:#}"))))?;
+        let threads = options.gate.as_ref().and_then(|g| g.threads()).or_else(crate::brake::fixed_threads).unwrap_or_else(thread_count);
+        let e = embedder(&model, threads).map_err(|e| anyhow!("{}", classify_load_error(&format!("{e:#}"))))?;
         let budget = token_budget();
         let mut results: Vec<Vec<f32>> = vec![vec![]; texts.len()];
         let windows = texts.len().div_ceil(batch_size.max(1));
@@ -468,6 +501,13 @@ pub async fn embed_passages(model: &str, prefix: &str, texts: Vec<String>, max_c
             let groups = plan_micro_batches(&batch, MAX_SEQ_TOKENS, budget);
             let n_groups = groups.len();
             for (g, group) in groups.into_iter().enumerate() {
+                let change = match turn.take() {
+                    Some(change) => change,
+                    None => rt.block_on(options.turn())?,
+                };
+                if let Some(n) = change {
+                    e.set_threads(n)?;
+                }
                 let refs: Vec<&str> = group.iter().map(|&k| batch[k].as_str()).collect();
                 let vectors = e.embed_group(&refs, b + 1 == windows && g + 1 == n_groups)?;
                 for (k, v) in group.into_iter().zip(vectors) {
@@ -525,7 +565,7 @@ pub fn debug_load_mem(model: &str) -> Result<()> {
     drop(tokenizer);
     release_free_memory();
     println!("tokenizer dropped, after trim: {}", rss_line());
-    let e = Embedder::load(model)?;
+    let e = Embedder::load(model, thread_count())?;
     println!("model loaded: {}", rss_line());
     release_free_memory();
     println!("model loaded, after trim: {}", rss_line());
@@ -587,7 +627,8 @@ fn start_idle_unload() {
     });
 }
 
-fn embedder(model: &str) -> Result<Arc<Embedder>> {
+/// `threads` counts only when the model isn't loaded yet.
+fn embedder(model: &str, threads: usize) -> Result<Arc<Embedder>> {
     start_idle_unload();
     let models = MODELS.get_or_init(Default::default);
     let mut guard = models.lock().unwrap();
@@ -596,7 +637,7 @@ fn embedder(model: &str) -> Result<Arc<Embedder>> {
     if let Some(e) = guard.get(model) {
         return Ok(e.clone());
     }
-    let e = Arc::new(Embedder::load(model)?);
+    let e = Arc::new(Embedder::load(model, threads)?);
     // Loading leaves the tokenizer's parse buffers free but mapped.
     release_free_memory();
     guard.insert(model.to_string(), e.clone());
@@ -623,7 +664,7 @@ fn cap_text(text: &str) -> &str {
 }
 
 pub fn tokens(model: &str, text: &str) -> Result<Vec<u32>> {
-    embedder(model)?.encode_ids(text)
+    embedder(model, thread_count())?.encode_ids(text)
 }
 
 /// `embedQuery`: the local model or the API, as the preset says.
@@ -642,7 +683,7 @@ pub async fn embed_query(model: &str, prefix: &str, query: &str) -> Result<Vec<f
         );
     }
     let (model, text) = (model.to_string(), format!("{prefix}{}", cap_text(query)));
-    tokio::task::spawn_blocking(move || embedder(&model)?.embed(&text)).await?
+    tokio::task::spawn_blocking(move || embedder(&model, thread_count())?.embed(&text)).await?
 }
 
 #[cfg(test)]
@@ -714,9 +755,13 @@ mod tests {
     fn a_dropped_model_loads_again_with_the_same_vectors() {
         let Ok(dir) = std::env::var("SCRYBE_TEST_MODEL_DIR") else { return };
         let dir = std::path::PathBuf::from(dir);
-        let first = Embedder::load_from(&dir).unwrap().embed("fn main() {}").unwrap();
-        let second = Embedder::load_from(&dir).unwrap().embed("fn main() {}").unwrap();
-        assert_eq!(first, second);
+        let first = Embedder::load_from(&dir, 2).unwrap().embed("fn main() {}").unwrap();
+        let again = Embedder::load_from(&dir, 2).unwrap();
+        assert_eq!(first, again.embed("fn main() {}").unwrap());
+        for threads in [1, 4, 3] {
+            again.set_threads(threads).unwrap();
+            assert_eq!(first, again.embed("fn main() {}").unwrap(), "{threads} threads");
+        }
         assert!(std::ptr::eq(ort_env().unwrap(), ort_env().unwrap()));
     }
 

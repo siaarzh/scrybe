@@ -530,7 +530,7 @@ impl Daemon {
         let jobs: Vec<Value> = ids
             .into_iter()
             .map(|project| {
-                let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: text("branch"), content_ref: text("contentRef"), full, on_demand: body["priority"] == "on_demand", manual: body["manual"] == true, ..Default::default() });
+                let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: text("branch"), content_ref: text("contentRef"), full, on_demand: body["priority"] == "on_demand", no_brake: body["brake"] == false, manual: body["manual"] == true, ..Default::default() });
                 let mut job = json!({ "jobId": r.job_id, "projectId": project, "sourceId": source.clone().unwrap_or_else(|| "all".into()), "branch": text("branch").unwrap_or_else(|| "HEAD".into()), "status": r.status });
                 if let Some(q) = r.queue_position {
                     job["queuePosition"] = json!(q);
@@ -1366,6 +1366,12 @@ pub async fn serve(store: Store) -> Result<()> {
     let port = listener.local_addr()?.port();
     let store = Arc::new(store);
     let queue = Queue::new(store.clone())?;
+    let (park, moved) = rss_guard::Limits::from_env().park_bytes(std::env::var("SCRYBE_BRAKE_PARK_RSS_MB").ok().as_deref());
+    if let Some(record) = moved {
+        jobs::diag(record);
+    }
+    queue.park_bytes.store(park, Ordering::SeqCst);
+    crate::host::start_clock();
     // Only the lock holder may treat jobs queued before it took the lock as left behind.
     if let Some(cutoff) = owned_since {
         close_orphaned_jobs(&queue, cutoff);

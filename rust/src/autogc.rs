@@ -163,7 +163,7 @@ pub fn sweep_ephemeral(queue: &Arc<Queue>) {
                         continue;
                     }
                     let _ = std::fs::remove_file(index::hashes_path(&p.id, &s.source_id, &label));
-                    let item = Item { job_id: String::new(), project: p.id.clone(), source: Some(s.source_id.clone()), branch: None, content_ref: None, mode: index::Mode::Incremental, gc_purge: Some(true), on_demand: false, requeue_attempt: None };
+                    let item = Item { job_id: String::new(), project: p.id.clone(), source: Some(s.source_id.clone()), branch: None, content_ref: None, mode: index::Mode::Incremental, gc_purge: Some(true), on_demand: false, no_brake: false, requeue_attempt: None };
                     if let Ok((orphans, freed)) = q.collect_garbage(&item, true).await {
                         swept.push(json!({ "projectId": p.id, "sourceId": s.source_id, "label": label, "orphansDeleted": orphans, "bytesFreed": freed }));
                     }

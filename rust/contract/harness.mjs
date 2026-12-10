@@ -319,6 +319,8 @@ export async function makeWorld({ embedder, serverEnv = {}, pinned, withOrigin =
     SCRYBE_DAEMON_NO_TICKET_FETCH: "1",
     SCRYBE_AUTO_GC: "false",
     SCRYBE_DAEMON_KEEP_ALIVE: "1",
+    // A busy machine must not hold the jobs up.
+    SCRYBE_HOST_BRAKE: "0",
     ...serverEnv,
   };
   for (const k of ["SCRYBE_DAEMON_MCP_HTTP", "SCRYBE_DAEMON_PORT", "SCRYBE_NO_AUTO_DAEMON"]) delete env[k];

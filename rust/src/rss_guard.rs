@@ -53,6 +53,24 @@ impl Limits {
         Limits::from(|name| std::env::var(name).ok())
     }
 
+    /// `resolveParkRssBytes`: own memory above which a running job is set aside, from `SCRYBE_BRAKE_PARK_RSS_MB` or
+    /// halfway between the ceilings, and the record to log when the given level had to move. 0 for never.
+    pub fn park_bytes(&self, raw: Option<&str>) -> (u64, Option<Value>) {
+        let (soft, hard) = (self.soft, self.hard);
+        if soft == 0 || hard == 0 {
+            return (0, None);
+        }
+        let Some(given) = raw.and_then(parse_int).filter(|v| *v > 0.0).map(|v| (v as u64).saturating_mul(MB)) else { return ((soft + hard).div_ceil(2), None) };
+        let moved = |event: &str, to: u64, message: &str| (to, Some(json!({ "event": event, "level": "warn", "configuredBytes": given, "parkBytes": to, "message": message })));
+        if given >= hard {
+            return moved("brake.park-level-lowered", soft.max(hard - MB), "SCRYBE_BRAKE_PARK_RSS_MB is at or above SCRYBE_DAEMON_MAX_RSS_HARD_MB; parking just under the hard ceiling instead");
+        }
+        if given < soft {
+            return moved("brake.park-level-raised", soft, "SCRYBE_BRAKE_PARK_RSS_MB is below SCRYBE_DAEMON_MAX_RSS_MB; parking at the soft ceiling instead");
+        }
+        (given, None)
+    }
+
     pub fn enabled(&self) -> bool {
         self.soft > 0 || self.hard > 0
     }
@@ -137,6 +155,20 @@ mod tests {
         let l = limits(&[("SCRYBE_DAEMON_MAX_RSS_MB", "0.5"), ("SCRYBE_DAEMON_MAX_RSS_HARD_MB", "-1")]);
         assert_eq!((l.soft, l.hard), (0, 3072 * MB));
         assert!(!limits(&[("SCRYBE_DAEMON_MAX_RSS_MB", "0"), ("SCRYBE_DAEMON_MAX_RSS_HARD_MB", "0")]).enabled());
+    }
+
+    #[test]
+    fn a_job_is_set_aside_between_the_two_ceilings() {
+        let l = limits(&[]);
+        assert_eq!(l.park_bytes(None), (2304 * MB, None));
+        assert_eq!(l.park_bytes(Some("junk")), (2304 * MB, None));
+        assert_eq!(l.park_bytes(Some("1536")), (1536 * MB, None));
+        let at = |raw| { let (bytes, record) = l.park_bytes(Some(raw)); (bytes / MB, record.unwrap()["event"].as_str().unwrap().to_string()) };
+        assert_eq!(at("100"), (1536, "brake.park-level-raised".into()));
+        assert_eq!(at("3072"), (3071, "brake.park-level-lowered".into()));
+        for off in ["SCRYBE_DAEMON_MAX_RSS_MB", "SCRYBE_DAEMON_MAX_RSS_HARD_MB"] {
+            assert_eq!(limits(&[(off, "0")]).park_bytes(Some("2000")), (0, None));
+        }
     }
 
     #[test]

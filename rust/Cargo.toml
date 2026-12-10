@@ -83,4 +83,4 @@ tokenizers = { path = "vendor/tokenizers" }
 
 [target.'cfg(windows)'.dependencies]
 # What `daemon up`, `stop` and `status` need to start a detached server and judge a pid, and the server's own memory read.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }

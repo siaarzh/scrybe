@@ -1,5 +1,6 @@
 //! Indexes one code source. Mirrors the code path of `indexSource` in `src/indexer.ts`, from the working
 //! tree or from a git ref. Ticket sources go to `index_ticket`.
+use crate::brake::Gate;
 use crate::branches::{self, Writer};
 use crate::chunk::{self, Chunk, Sizes};
 use crate::config::{data_dir, Settings};
@@ -38,6 +39,8 @@ pub struct Options {
     pub job_id: Option<String>,
     /// Live counters for whoever started the run: a job's status, or the command line's progress line.
     pub progress: Option<ProgressSink>,
+    /// Holds a server's job back while the machine is busy, low on memory or hot.
+    pub gate: Option<Arc<Gate>>,
 }
 
 /// `onScanProgress`, `onEmbedProgress`, `onProgress` and `onDownloadProgress`, as one callback.
@@ -67,6 +70,14 @@ impl std::fmt::Debug for ProgressSink {
 }
 
 impl Options {
+    /// Waits until the next batch may be embedded; see `Gate::pass`.
+    pub async fn turn(&self) -> Result<Option<usize>> {
+        match &self.gate {
+            Some(gate) => gate.pass(self.cancel.as_deref()).await,
+            None => Ok(None),
+        }
+    }
+
     pub fn report(&self, p: Progress) {
         if let Some(sink) = &self.progress {
             (sink.0)(p);
@@ -297,8 +308,8 @@ struct Run<'a> {
 impl Run<'_> {
     async fn embed(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         match &mut self.halving {
-            Some(session) => embed_api::embed_batched(&self.embedding, &texts, self.delay_ms, session).await,
-            None => embed::embed_passages(&self.embedding.model, &self.embedding.passage_prefix, texts, self.max_chars, self.batch_size, self.options.download_progress()).await,
+            Some(session) => embed_api::embed_batched(&self.embedding, &texts, self.delay_ms, session, self.options).await,
+            None => embed::embed_passages(&self.embedding.model, &self.embedding.passage_prefix, texts, self.max_chars, self.batch_size, self.options).await,
         }
     }
 

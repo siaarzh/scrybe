@@ -1,5 +1,6 @@
 //! The job queue and its durable rows. Mirrors `src/daemon/queue.ts`, `src/jobs.ts` and `src/jobs-store.ts`:
 //! no two jobs for one project at once, a cap across projects, and rows other processes can read.
+use crate::brake::{Act, Gate};
 use crate::branches;
 use crate::config::data_dir;
 use crate::index::{self, Mode, Options};
@@ -13,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -102,6 +103,18 @@ impl Rows {
     /// `total` is only known when embedding begins.
     fn set_progress(&self, id: &str, total: Option<usize>, files: usize, chunks: usize) {
         let _ = self.lock().execute("UPDATE jobs SET files_total=COALESCE(?, files_total), files_done=?, chunks_embedded=? WHERE job_id=?", params![total.map(|n| n as i64), files as i64, chunks as i64, id]);
+    }
+
+    fn pause(&self, id: &str, reason: &str, at: i64) {
+        let _ = self.lock().execute("UPDATE jobs SET status='paused', pause_reason=?, paused_at=? WHERE job_id=? AND status='running'", params![reason, at, id]);
+    }
+
+    fn resume(&self, id: &str) {
+        let _ = self.lock().execute("UPDATE jobs SET status='running', pause_reason=NULL, paused_at=NULL WHERE job_id=? AND status='paused'", [id]);
+    }
+
+    fn defer(&self, id: &str) {
+        let _ = self.lock().execute("UPDATE jobs SET status='deferred_memory', pause_reason=NULL, paused_at=NULL, error_message='deferred: daemon memory is high' WHERE job_id=? AND status IN ('running','paused')", [id]);
     }
 
     fn finish(&self, id: &str, status: &str, at: i64, error: Option<&str>) {
@@ -320,6 +333,8 @@ pub struct Item {
     pub gc_purge: Option<bool>,
     /// Someone asked for this run and waits for it.
     pub on_demand: bool,
+    /// Never paused, and no thread cap.
+    pub no_brake: bool,
     /// How often this work has been run again after a restart cut it off.
     pub requeue_attempt: Option<i64>,
 }
@@ -350,6 +365,8 @@ pub struct Request {
     pub gc_purge: Option<bool>,
     /// Someone asked for this run and waits for it. Otherwise it is background work.
     pub on_demand: bool,
+    /// Never paused, and no thread cap.
+    pub no_brake: bool,
     /// A person started it, so it runs even if restarts kept cutting this work off.
     pub manual: bool,
     /// Drop the request while this source and branch is being indexed.
@@ -506,6 +523,8 @@ pub struct Queue {
     hooks: Mutex<Vec<Hook>>,
     /// One request at a time: two for the same work must not both find nothing waiting.
     submitting: Mutex<()>,
+    /// Own memory above which a running job is set aside; 0 for never.
+    pub park_bytes: AtomicU64,
     /// Dropped work already logged.
     warned: Mutex<HashSet<String>>,
     // Watcher threads submit jobs from outside the runtime, so spawn through a stored handle.
@@ -539,6 +558,7 @@ impl Queue {
             stopped: AtomicBool::new(false),
             hooks: Mutex::new(Vec::new()),
             submitting: Mutex::default(),
+            park_bytes: AtomicU64::new(0),
             warned: Mutex::default(),
             rt: tokio::runtime::Handle::current(),
         }))
@@ -642,6 +662,7 @@ impl Queue {
             let mut st = self.lock();
             if let Some(i) = st.pending.iter().position(|p| p.covers(&req)) {
                 st.pending[i].on_demand |= req.on_demand;
+                st.pending[i].no_brake |= req.no_brake;
                 return Submitted { queue_position: Some(i), duplicate_of_pending: true, ..Submitted::new(st.pending[i].job_id.clone(), "queued") };
             }
             if let Some(a) = st.active.values().find(|a| req.skip_if_active && a.same_branch(&req)) {
@@ -663,7 +684,7 @@ impl Queue {
                 return Submitted::new(job_id, "rejected");
             }
         }
-        let item = Item { job_id: job_id.clone(), project: req.project, source: req.source, branch: req.branch, content_ref: req.content_ref, mode, gc_purge: req.gc_purge, on_demand: req.on_demand, requeue_attempt: req.requeue_attempt };
+        let item = Item { job_id: job_id.clone(), project: req.project, source: req.source, branch: req.branch, content_ref: req.content_ref, mode, gc_purge: req.gc_purge, on_demand: req.on_demand, no_brake: req.no_brake, requeue_attempt: req.requeue_attempt };
         // The row first, so the job can be found and run again if this process dies.
         if item.gc_purge.is_some() {
             self.rows.insert_queued_gc(&item);
@@ -872,6 +893,9 @@ impl Queue {
             state["contentRef"] = json!(c);
         }
         state["priority"] = json!(if item.on_demand { "on_demand" } else { "background" });
+        if item.no_brake {
+            state["brake"] = json!(false);
+        }
         let cancels = Cancels { job: Arc::default(), tasks: sources.iter().map(|s| (s.clone(), Arc::default())).collect() };
         let (cancel, tasks) = (cancels.job.clone(), cancels.tasks.clone());
         {
@@ -899,6 +923,67 @@ impl Queue {
         if let Some(job) = self.lock().jobs.get_mut(id) {
             f(job);
         }
+    }
+
+    /// `createJobGate`.
+    fn gate(self: &Arc<Self>, id: &str, on_demand: bool, brake: bool) -> Arc<Gate> {
+        let (me, id) = (self.clone(), id.to_string());
+        Gate::new(on_demand, brake, self.park_bytes.load(Ordering::SeqCst), move |act| match act {
+            Act::Pause(reason) => me.pause(&id, reason),
+            Act::Resume => me.resume(&id),
+            Act::Park => me.park(&id),
+        })
+    }
+
+    /// `pauseJob`: the job keeps its place and is shown as paused.
+    fn pause(&self, id: &str, reason: &str) -> bool {
+        let mut st = self.lock();
+        let Some(job) = st.jobs.get_mut(id).filter(|j| j["status"] == "running") else { return false };
+        let at = now_ms();
+        job["status"] = json!("paused");
+        job["pause_reason"] = json!(reason);
+        job["paused_at"] = json!(at);
+        self.rows.pause(id, reason, at);
+        true
+    }
+
+    /// `resumeJob`.
+    fn resume(&self, id: &str) -> bool {
+        let mut st = self.lock();
+        let Some(job) = st.jobs.get_mut(id).filter(|j| j["status"] == "paused") else { return false };
+        job["status"] = json!("running");
+        job["pause_reason"] = Value::Null;
+        job["paused_at"] = Value::Null;
+        self.rows.resume(id);
+        true
+    }
+
+    /// `deferActiveJobForMemory`: stops a job and leaves it for the next server to run. It gives up its place in the
+    /// queue as its run ends, right after this.
+    fn park(&self, id: &str) -> bool {
+        let item = {
+            let mut st = self.lock();
+            let Some(item) = st.active.get(id).cloned() else { return false };
+            let Some(job) = st.jobs.get_mut(id).filter(|j| is_live(j)) else { return false };
+            job["status"] = json!("deferred_memory");
+            job["pause_reason"] = Value::Null;
+            job["paused_at"] = Value::Null;
+            self.rows.defer(id);
+            if let Some(cancels) = st.cancels.get(id) {
+                cancels.all();
+            }
+            item
+        };
+        let mut event = json!({ "ts": now_iso(), "level": "warn", "event": "job.deferred", "projectId": item.project });
+        if let Some(s) = &item.source {
+            event["sourceId"] = json!(s);
+        }
+        if let Some(b) = &item.branch {
+            event["branch"] = json!(b);
+        }
+        event["detail"] = json!({ "jobId": id, "reason": "memory" });
+        self.emit(event);
+        true
     }
 
     /// The `onDownloadProgress`, `onScanProgress`, `onEmbedProgress` and `onProgress` handlers of `runTasks`. Scan
@@ -962,7 +1047,7 @@ impl Queue {
     async fn run(self: Arc<Self>, item: Item, tasks: Vec<(String, Arc<AtomicBool>)>, cancel: Arc<AtomicBool>, started: i64) {
         let mut span = Span::start();
         let provider = provider_of(&item.project, item.source.as_deref());
-        let options = Options { branch: given(&item.branch), content_ref: given(&item.content_ref), cancel: None, job_id: Some(item.job_id.clone()), progress: None };
+        let options = Options { branch: given(&item.branch), content_ref: given(&item.content_ref), cancel: None, job_id: Some(item.job_id.clone()), progress: None, gate: Some(self.gate(&item.job_id, item.on_demand, !item.no_brake)) };
         for (i, (source, task_cancel)) in tasks.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 self.update_job(&item.job_id, |job| {
@@ -1017,6 +1102,13 @@ impl Queue {
         let finished = now_ms();
         let (status, error) = {
             let mut st = self.lock();
+            // Left for the next server, so its row stays as it is.
+            if st.jobs.get(&item.job_id).is_some_and(|j| !is_live(j)) {
+                st.cancels.remove(&item.job_id);
+                st.active.remove(&item.job_id);
+                drop(st);
+                return self.drain();
+            }
             let job = st.jobs.get_mut(&item.job_id);
             let mut status = "done";
             let mut error = None;
@@ -1080,7 +1172,7 @@ impl Queue {
         self.rows.insert_running_all(&id, started);
         let (me, job) = (self.clone(), id.clone());
         self.rt.spawn(async move {
-            let options = Options { cancel: Some(cancel), ..Default::default() };
+            let options = Options { cancel: Some(cancel), gate: Some(me.gate(&job, true, true)), ..Default::default() };
             let mut failed = vec![];
             'projects: for p in registry::list_projects() {
                 me.update_job(&job, |j| j["current_project"] = json!(p.id));
@@ -1088,11 +1180,17 @@ impl Queue {
                     if let Err(e) = caught(index::index_source(&me.store, &p.id, &s.source_id, Mode::Incremental, &options)).await {
                         if e.to_string() == index::CANCELLED {
                             let at = now_ms();
+                            let mut live = false;
                             me.update_job(&job, |j| {
-                                j["status"] = json!("cancelled");
-                                j["finished_at"] = json!(at);
+                                live = is_live(j);
+                                if live {
+                                    j["status"] = json!("cancelled");
+                                    j["finished_at"] = json!(at);
+                                }
                             });
-                            me.rows.finish(&job, "cancelled", at, None);
+                            if live {
+                                me.rows.finish(&job, "cancelled", at, None);
+                            }
                             break 'projects;
                         }
                         failed.push(format!("{}: {e:#}", p.id));
@@ -1166,10 +1264,15 @@ impl Queue {
         any
     }
 
-    /// `stopQueue` and `cancelAllJobs`: nothing starts from here on, and what runs is told to stop.
+    /// `stopQueue`, `interruptPausedJobs` and `cancelAllJobs`: nothing starts from here on, and what runs is told to
+    /// stop. A paused job's row stays paused, for the next server to run again.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        for cancels in self.lock().cancels.values() {
+        let mut st = self.lock();
+        for job in st.jobs.values_mut().filter(|j| j["status"] == "paused") {
+            job["status"] = json!("interrupted");
+        }
+        for cancels in st.cancels.values() {
             cancels.all();
         }
     }
@@ -1210,7 +1313,7 @@ mod tests {
     }
 
     fn waiting(jobs: &[(&str, &str)]) -> State {
-        let item = |id: &str, project: &str| Item { job_id: id.into(), project: project.into(), source: None, branch: None, content_ref: None, mode: Mode::Incremental, gc_purge: None, on_demand: false, requeue_attempt: None };
+        let item = |id: &str, project: &str| Item { job_id: id.into(), project: project.into(), source: None, branch: None, content_ref: None, mode: Mode::Incremental, gc_purge: None, on_demand: false, no_brake: false, requeue_attempt: None };
         State { pending: jobs.iter().map(|(id, p)| item(id, p)).collect(), active: HashMap::new(), jobs: HashMap::new(), cancels: HashMap::new(), ring: VecDeque::new() }
     }
 
