@@ -18,7 +18,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const COLD_START_DEFAULT_MS: u64 = 15_000;
 const COLD_START_CEILING_MS: u64 = 20_000;
-const CALL_START_BUDGET: Duration = Duration::from_secs(15);
+/// After the first call, as today's `ensureRunning(5000)` on a call's retry path.
+const CALL_START_BUDGET: Duration = Duration::from_secs(5);
 const INIT_START_BUDGET: Duration = Duration::from_secs(30);
 const POLL_EVERY_MS: u64 = 2_000;
 const POLL_FOR_MS: u64 = 300_000;
