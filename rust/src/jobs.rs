@@ -821,6 +821,11 @@ impl Queue {
         });
     }
 
+    /// A table's rows, 0 when they can't be counted.
+    pub async fn count_rows(&self, table: &str) -> usize {
+        self.store.count_rows(table).await.unwrap_or(0)
+    }
+
     /// The server's look at its tables when it starts: each corrupt one is announced.
     pub async fn check_tables(&self) {
         for project in registry::list_projects() {

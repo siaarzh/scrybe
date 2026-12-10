@@ -10,6 +10,7 @@ mod collate;
 mod config;
 mod coverage;
 mod daemon_log;
+mod dashboard;
 mod doctor;
 mod embed;
 mod embed_api;
@@ -19,6 +20,7 @@ mod forgejo_issues;
 mod github_issues;
 mod gitlab_issues;
 mod http;
+mod ignore_wizard;
 mod hooks;
 mod host;
 mod index;
@@ -58,6 +60,7 @@ mod store;
 mod ticket_poll;
 mod tools;
 mod uninstall;
+mod upgrade;
 mod usage;
 mod watch;
 
@@ -363,7 +366,7 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::Init { register_only } => Box::pin(onboarding::run_wizard(store, register_only)).await,
         Command::Doctor(args) => Box::pin(doctor::doctor(store, args)).await,
         Command::Migrate(args) => Box::pin(migrate::run(store, args)).await,
-        Command::Ignore { action } => ops::ignore(action),
+        Command::Ignore { action } => ops::ignore(action).await,
         Command::Uninstall(args) => {
             drop(store);
             Box::pin(uninstall::run(args)).await;

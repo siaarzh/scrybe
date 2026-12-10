@@ -1266,13 +1266,21 @@ describe("the ignore commands", () => {
     assert.deepEqual([r.status, r.stdout, r.stderr], [1, "", "error: required option '-S, --source-id <id>' not specified\n"]);
   });
 
-  test("the interactive editor is not in this build", { skip: BUILD === "rust" ? false : "today's build opens a wizard" }, async () => {
-    for (const args of [["ignore"], ["ignore", "edit"]]) {
-      const r = await w.cli(...args);
-      assert.equal(r.status, 1);
-      assert.equal(r.stdout, "");
-      assert.match(r.stderr, /^\[scrybe\] .*not available in this build yet/);
-    }
+  test("the editor opens the file of the only source, and asks to index again once it has rules", { skip: process.platform === "win32" && "needs a shell" }, async () => {
+    rmSync(file(), { force: true });
+    const opened = `\nOpening editor at ${file()}\n(Close the editor window to continue.)\n`;
+    const text = (r) => r.stdout.replace(/^[│●└┌◆|T•—*] {0,2}/gmu, "").replace(/\n+/g, "\n");
+    const edit = (VISUAL, ...args) => w.cliWith({ VISUAL, EDITOR: "false", NO_COLOR: "1" }, "ignore", ...args);
+    let r = await edit("true", "edit");
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(text(r).includes(`Project: demo${opened}No rules in file (comment-only or empty). No reindex needed.\nDone. Run 'scrybe ignore' again to add rules.\n`), r.stdout);
+    const made = readFileSync(file(), "utf8");
+    assert.match(made, /^# Private ignore rules for demo\/primary\n#\n# Applied additively[^]*\n# This file lives in scrybe's DATA_DIR and is never committed\.\n$/);
+    r = await edit("printf 'vendor/\\n*.gen.ts\\n' >> ");
+    assert.ok(text(r).includes(opened), r.stdout);
+    assert.match(r.stdout, /Reindex demo\/primary now to apply changes\? \(2 rules\)/);
+    assert.equal(readFileSync(file(), "utf8"), made + "vendor/\n*.gen.ts\n");
+    rmSync(file());
   });
 });
 
@@ -1769,11 +1777,8 @@ describe("the status command", () => {
     assert.match(l[3], /^Mode {11}(on-demand|always-on)/);
   });
 
-  test("the live dashboard is not in this build", { skip: BUILD === "rust" ? false : "today's build draws one" }, async () => {
-    const r = await w.cli("status", "--watch");
-    assert.equal(r.status, 1);
-    assert.equal(r.stdout, "");
-    assert.match(r.stderr, /^\[scrybe\] .*not available in this build yet/);
+  test("the live dashboard needs a terminal", async () => {
+    for (const args of [["status", "--watch"], ["daemon", "status", "--watch"]]) assert.equal((await w.cli(...args)).status, 1);
   });
 });
 
@@ -4956,14 +4961,13 @@ describe("what the file watcher reacts to", () => {
     }, 60_000, "the jobs to settle");
   };
 
-  test("a job the watcher starts is in the server's queue and not in the job list", async () => {
-    const listed = async () => (await c.call("list_jobs")).value.jobs.map((j) => j.job_id);
-    const [before, seen] = [await listed(), jobs()];
+  test("a job the watcher starts is in the job list", async () => {
+    const seen = jobs();
     await starts("a saved file", () => writeFileSync(join(w.repo, "src/unlisted.ts"), "export function savedUnlisted() {}\n"));
     await indexed("savedUnlisted");
     assert.ok(jobs() > seen);
-    assert.deepEqual(await listed(), before);
     const id = w.logged("job.started").at(-1).detail.jobId;
+    assert.ok((await c.call("list_jobs")).value.jobs.some((j) => j.job_id === id && j.status === "done"));
     assert.equal((await c.call("reindex_status", { job_id: id })).value.status, "done");
   });
 
@@ -7359,4 +7363,37 @@ Run \`npm uninstall -g scrybe-cli\` to remove the CLI binary.
     assert.equal(lines.length, 2);
     return lines.map((l) => l + "\n").join("");
   };
+});
+
+describe("vectors a local model made before they changed", () => {
+  let w, host, c;
+  before(async () => {
+    host = await fakeModelHost();
+    w = await makeWorld({ serverEnv: { SCRYBE_MODEL_REMOTE_HOST: host.url, SCRYBE_MODEL_CACHE_DIR: "" } });
+    await w.cli("projects");
+    useLocalModel(w);
+    const config = JSON.parse(readFileSync(join(w.data, "config.json"), "utf8"));
+    config.embedding_presets.far = { provider: "custom", model: "m", base_url: "http://127.0.0.1:9/v1", dim: 8 };
+    config.assignments.text_preset = "far";
+    writeFileSync(join(w.data, "config.json"), JSON.stringify(config));
+    const [demo] = JSON.parse(readFileSync(join(w.data, "projects.json"), "utf8"));
+    const [primary] = demo.sources;
+    const old = { ...primary, source_id: "old" };
+    delete old.embedding_schema_version;
+    const tracker = { source_id: "tracker", embedding_schema_version: 1, source_config: { type: "ticket", provider: "gitlab", base_url: "http://127.0.0.1:9", project_id: "1", token: "t" } };
+    writeFileSync(join(w.data, "projects.json"), JSON.stringify([{ ...demo, sources: [primary, old, tracker] }]));
+    ({ c } = await startedServer(w));
+  });
+  after(async () => { await w.stop(); host.close(); });
+
+  test("a server indexes them again as it starts, and leaves the rest", async () => {
+    const said = () => readFileSync(join(w.data, "daemon-log.jsonl"), "utf8").split("\n").filter((l) => l.includes('"embedding_migration_scan"')).map((l) => JSON.parse(l));
+    await until(() => said().length === 3, 15_000, "the scan");
+    const seen = said().map(({ ts, ...rest }) => rest);
+    const line = (source, decision, from_version) => ({ evt: "embedding_migration_scan", project: "demo", source, decision, from_version, to_version: 2 });
+    assert.deepEqual(seen, [line("primary", "skipped_already_migrated", 2), { ...line("old", "auto_enqueued", 1), chunks: 0 }, line("tracker", "skipped_non_local", 1)]);
+    const started = await until(() => w.logged("job.started").filter((e) => e.detail.mode === "full").length > 0 && w.logged("job.started"), 10_000, "the job");
+    assert.deepEqual(started.filter((e) => e.detail.mode === "full").map((e) => e.sourceId), ["old"]);
+    assert.deepEqual((await c.call("queue_status", {})).value.awaiting_migration, []);
+  });
 });

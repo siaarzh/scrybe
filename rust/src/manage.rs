@@ -183,7 +183,7 @@ pub fn list_branches(queue: &Arc<Queue>, a: &Value) -> Result<Value> {
 
 // ─── Private ignore rules ────────────────────────────────────────────────────
 
-fn ignore_path(project: &str, source: &str) -> PathBuf {
+pub fn ignore_path(project: &str, source: &str) -> PathBuf {
     data_dir().join("ignores").join(project).join(format!("{source}.gitignore"))
 }
 
@@ -192,7 +192,7 @@ fn text_of(path: &Path) -> String {
 }
 
 /// `loadPrivateIgnore`: None when there is no file.
-fn load(path: &Path) -> Option<String> {
+pub fn load(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
@@ -201,7 +201,7 @@ fn rule_lines(content: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `countRules`.
-fn count_rules(content: Option<&str>) -> usize {
+pub fn count_rules(content: Option<&str>) -> usize {
     content.map_or(0, |c| rule_lines(c).count())
 }
 

@@ -151,6 +151,11 @@ export function useLocalModel(world) {
   const preset = { provider: "local", model: LOCAL_MODEL, prompt_template: { query: "query: ", passage: "passage: " }, max_input_tokens: 512 };
   const config = { schema_version: 1, embedding_presets: { "local-default-code": preset, "local-default-text": preset }, assignments: { code_preset: "local-default-code", text_preset: "local-default-text" } };
   writeFileSync(join(world.data, "config.json"), JSON.stringify(config, null, 2));
+  // Marked as up to date, or a server would index every source as it starts.
+  const path = join(world.data, "projects.json");
+  const projects = JSON.parse(readFileSync(path, "utf8"));
+  for (const source of projects.flatMap((p) => p.sources)) source.embedding_schema_version ??= 2;
+  writeFileSync(path, JSON.stringify(projects, null, 2));
 }
 
 export const GITLAB_TOKEN = "contract-gitlab-token";

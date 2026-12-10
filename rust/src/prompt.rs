@@ -86,7 +86,7 @@ fn colour() -> bool {
     })
 }
 
-fn style(codes: &[(u8, u8)], s: &str) -> String {
+pub fn style(codes: &[(u8, u8)], s: &str) -> String {
     if !colour() {
         return s.to_string();
     }
@@ -95,14 +95,17 @@ fn style(codes: &[(u8, u8)], s: &str) -> String {
     format!("{open}{s}{close}")
 }
 
-const CYAN: (u8, u8) = (36, 39);
-const GREEN: (u8, u8) = (32, 39);
-const RED: (u8, u8) = (31, 39);
-const YELLOW: (u8, u8) = (33, 39);
-const BLUE: (u8, u8) = (34, 39);
+pub const CYAN: (u8, u8) = (36, 39);
+pub const GREEN: (u8, u8) = (32, 39);
+pub const RED: (u8, u8) = (31, 39);
+pub const YELLOW: (u8, u8) = (33, 39);
+pub const BLUE: (u8, u8) = (34, 39);
 const GRAY: (u8, u8) = (90, 39);
 const MAGENTA: (u8, u8) = (35, 39);
-const DIM: (u8, u8) = (2, 22);
+pub const WHITE: (u8, u8) = (37, 39);
+pub const BOLD: (u8, u8) = (1, 22);
+pub const UNDERLINE: (u8, u8) = (4, 24);
+pub const DIM: (u8, u8) = (2, 22);
 const INVERSE: (u8, u8) = (7, 27);
 const HIDDEN: (u8, u8) = (8, 28);
 const STRIKE: (u8, u8) = (9, 29);
@@ -114,7 +117,7 @@ fn dim(s: &str) -> String {
     style(&[DIM], s)
 }
 
-fn out(s: &str) {
+pub fn out(s: &str) {
     let mut o = std::io::stdout().lock();
     let _ = o.write_all(s.as_bytes());
     let _ = o.flush();
@@ -167,7 +170,7 @@ pub fn warn(m: &str) {
 // ─── Keys ────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
-enum Key {
+pub enum Key {
     Up,
     Down,
     Left,
@@ -327,7 +330,7 @@ impl Drop for Raw {
 static PENDING: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 
 /// The next key; at the end of stdin the process leaves as Node's would, with code 0.
-fn next_key() -> Key {
+pub fn next_key() -> Key {
     loop {
         {
             let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -349,21 +352,25 @@ fn next_key() -> Key {
 /// The raw-mode settings to put back before leaving from inside a prompt.
 static RESTORE: Mutex<Option<Raw>> = Mutex::new(None);
 
-fn restore_and_exit(code: i32) -> ! {
+pub fn restore_and_exit(code: i32) -> ! {
     drop(RESTORE.lock().unwrap_or_else(|e| e.into_inner()).take());
     std::process::exit(code)
 }
 
 // ─── Frames ──────────────────────────────────────────────────────────────────
 
-/// Terminal width, 80 when it can't be read.
 fn columns() -> usize {
+    size().0
+}
+
+/// The terminal's columns and rows, 80 by 24 when they can't be read.
+pub fn size() -> (usize, usize) {
     #[cfg(unix)]
     // SAFETY: TIOCGWINSZ fills a zeroed winsize.
     unsafe {
         let mut w: libc::winsize = std::mem::zeroed();
         if libc::ioctl(1, libc::TIOCGWINSZ, &mut w) == 0 && w.ws_col > 0 {
-            return w.ws_col as usize;
+            return (w.ws_col as usize, w.ws_row as usize);
         }
     }
     #[cfg(windows)]
@@ -374,11 +381,11 @@ fn columns() -> usize {
         if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) != 0 {
             let w = (info.srWindow.Right - info.srWindow.Left + 1) as usize;
             if w > 0 {
-                return w;
+                return (w, (info.srWindow.Bottom - info.srWindow.Top + 1) as usize);
             }
         }
     }
-    80
+    (80, 24)
 }
 
 fn visible_width(s: &str) -> usize {
@@ -552,7 +559,7 @@ fn hint_of(c: &Choice) -> String {
     c.hint.as_ref().map_or(String::new(), |h| format!(" {}", dim(&format!("({h})"))))
 }
 
-fn begin() {
+pub fn begin() {
     let mut r = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
     if r.is_none() {
         *r = Some(Raw::enter());

@@ -80,7 +80,7 @@ pub enum DaemonAction {
     },
     /// [deprecated] Use `scrybe status` instead
     Status {
-        /// Live dashboard (not available in this build)
+        /// Live dashboard
         #[arg(long)]
         watch: bool,
     },
@@ -471,12 +471,9 @@ pub async fn gc(store: Store, args: GcArgs) {
 
 // ─── ignore ──────────────────────────────────────────────────────────────────
 
-fn ignore_inner(action: Option<IgnoreAction>) -> Result<()> {
+async fn ignore_inner(action: Option<IgnoreAction>) -> Result<()> {
     match action {
-        None | Some(IgnoreAction::Edit) => {
-            eprintln!("[scrybe] The ignore editor is not available in this build yet. Use 'ignore list' and 'ignore get'.");
-            std::process::exit(1);
-        }
+        None | Some(IgnoreAction::Edit) => crate::ignore_wizard::run().await,
         Some(IgnoreAction::List { project_id, json }) => {
             let mut a = serde_json::Map::new();
             if let Some(id) = given(&project_id) {
@@ -520,8 +517,8 @@ fn ignore_inner(action: Option<IgnoreAction>) -> Result<()> {
     }
 }
 
-pub fn ignore(action: Option<IgnoreAction>) {
-    finish(ignore_inner(action));
+pub async fn ignore(action: Option<IgnoreAction>) {
+    finish(ignore_inner(action).await);
 }
 
 // ─── daemon ──────────────────────────────────────────────────────────────────
@@ -806,7 +803,7 @@ async fn restart(store: Store, force: bool) -> Result<()> {
 async fn old_status(watch: bool) -> Result<()> {
     eprintln!("[scrybe] 'daemon status' is deprecated — use 'scrybe status' instead (will be removed in v2.0)");
     if watch {
-        crate::status::no_dashboard();
+        crate::status::dashboard().await;
     }
     let Some((_, port)) = pidfile().filter(|(_, port)| *port > 0) else {
         say("Daemon is not running.");

@@ -25,7 +25,7 @@ pub struct StatusArgs {
     /// Show all projects (no truncation)
     #[arg(short = 'a', long)]
     all: bool,
-    /// Live dashboard (not available in this build)
+    /// Live dashboard (requires daemon)
     #[arg(long)]
     watch: bool,
     /// Show indexed and total files by folder
@@ -54,10 +54,13 @@ struct Summary {
     sources: Vec<Src>,
 }
 
-/// The live-data message for a dashboard this build doesn't have.
-pub(crate) fn no_dashboard() -> ! {
-    eprintln!("[scrybe] The live dashboard (--watch) is not available in this build yet. Use 'scrybe status' without it.");
-    std::process::exit(1)
+/// The live dashboard, for a server that is there.
+pub(crate) async fn dashboard() -> ! {
+    let Some((_, port)) = crate::ops::pidfile().filter(|(_, port)| *port > 0) else {
+        eprintln!("[scrybe] watch mode requires daemon — run `scrybe daemon start`");
+        std::process::exit(1)
+    };
+    crate::dashboard::watch(port).await
 }
 
 fn project_info(id: &str) -> Result<Value> {
@@ -332,7 +335,7 @@ async fn status_inner(store: Store, args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     if args.watch {
-        no_dashboard();
+        dashboard().await;
     }
     let covered = coverage::all(None)?;
     let daemon = daemon_info().await;

@@ -28,19 +28,24 @@ pub enum HookAction {
     },
 }
 
-/// `path.join(repo, ".git", "hooks")`, with `.` and `..` worked out.
-fn hooks_dir(repo: &Path) -> PathBuf {
+/// The path with `.` and `..` worked out by name alone.
+pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in repo.components() {
+    for c in path.components() {
         match c {
             Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::RootDir)) => {}
             Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
                 out.pop();
             }
             c => out.push(c),
         }
     }
-    out.join(".git").join("hooks")
+    out
+}
+
+fn hooks_dir(repo: &Path) -> PathBuf {
+    lexical(repo).join(".git").join("hooks")
 }
 
 fn has_block(content: &[u8]) -> bool {

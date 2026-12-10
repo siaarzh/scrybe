@@ -606,7 +606,7 @@ impl Daemon {
                 Ok(json!({ "job_id": id, "cancelled": self.queue.cancel(id, a["source_id"].as_str()) }))
             }
             "list_jobs" => self.queue.list_jobs(a["status"].as_str()).map(|jobs| { let count = jobs.len(); json!({ "jobs": jobs, "count": count }) }),
-            "queue_status" => self.queue.rows.queue_status(given(a, "project_id")).map(|(running, queued)| json!({ "running": running, "queued": queued, "awaiting_migration": [] })),
+            "queue_status" => self.queue.rows.queue_status(given(a, "project_id")).map(|(running, queued)| json!({ "running": running, "queued": queued, "awaiting_migration": crate::upgrade::awaiting(given(a, "project_id")) })),
             "status" => self.status_tool(a),
             "gc" => self.gc_tool(a),
             "list_pinned_branches" | "pin_branches" | "unpin_branches" => self.pin_tool(name, a),
@@ -1117,7 +1117,7 @@ async fn handle(mut socket: TcpStream, d: Arc<Daemon>) -> Result<()> {
         ("GET", p) if p.starts_with("/queue-status") => {
             let project = query_param(query, "project_id").filter(|p| !p.is_empty());
             let (running, queued) = d.queue.rows.queue_status(project.as_deref()).unwrap_or_default();
-            json_res(&mut s, "200 OK", &json!({ "running": running, "queued": queued, "awaiting_migration": [] })).await
+            json_res(&mut s, "200 OK", &json!({ "running": running, "queued": queued, "awaiting_migration": crate::upgrade::awaiting(project.as_deref()) })).await
         }
         ("POST", "/pause") => {
             // A status word only, as today: jobs and watchers carry on.
@@ -1409,6 +1409,7 @@ pub async fn serve(store: Store) -> Result<()> {
     autogc::sweep_ephemeral(&queue);
     let checker = queue.clone();
     tokio::spawn(async move { checker.check_tables().await });
+    tokio::spawn(crate::upgrade::scan(queue.clone()));
 
     let ticking = d.clone();
     tokio::spawn(async move {
