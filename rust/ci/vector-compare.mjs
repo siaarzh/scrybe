@@ -1,12 +1,13 @@
 // Compares the stored vectors each system wrote for the same folder, row by row on chunk_id.
-// Usage: node vector-compare.mjs <dir with one vectors-<system> folder per system>
-import { readdirSync, readFileSync } from "node:fs";
+// Usage: node vector-compare.mjs <dir with one <prefix><system> folder per system> [prefix, default vectors-]
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(join(process.cwd(), "node_modules", "x.js"));
 const lancedb = require("@lancedb/lancedb");
 const root = process.argv[2];
+const prefix = process.argv[3] ?? "vectors-";
 
 async function rows(dir) {
   const projects = JSON.parse(readFileSync(join(dir, "projects.json"), "utf8"));
@@ -32,10 +33,13 @@ function compare(a, b) {
   return { compared, identical, mean_cosine: compared ? +(sum / compared).toFixed(6) : null, min_cosine: compared ? +min.toFixed(6) : null, only_in_first: onlyA, only_in_second: onlyB };
 }
 
-const systems = readdirSync(root).filter((d) => d.startsWith("vectors-")).sort();
-const data = Object.fromEntries(await Promise.all(systems.map(async (s) => [s.slice(8), await rows(join(root, s))])));
+const systems = readdirSync(root).filter((d) => d.startsWith(prefix)).sort();
+const data = Object.fromEntries(await Promise.all(systems.map(async (s) => [s.slice(prefix.length), await rows(join(root, s))])));
 const names = Object.keys(data);
 console.log("rows per system:", Object.fromEntries(names.map((n) => [n, data[n].size])));
+const cpu = (s) => { const f = join(root, prefix + s, "cpu.txt"); return existsSync(f) ? readFileSync(f, "utf8").trim() : "not recorded"; };
+console.log("vector width per system:", Object.fromEntries(names.map((n) => [n, data[n].values().next().value?.length ?? 0])));
+console.log("CPU per system:", Object.fromEntries(names.map((n) => [n, cpu(n)])));
 let missing = 0;
 for (let i = 0; i < names.length; i++) {
   for (let j = i + 1; j < names.length; j++) {

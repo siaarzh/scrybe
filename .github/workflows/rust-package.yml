@@ -217,6 +217,39 @@ jobs:
           "$B/scrybe-rs$EXT" source add -P vec -S primary --type code --root "$R"
           mkdir -p "$T/vectors"
           cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/vectors/"
+          # The processor goes with the vectors, since onnxruntime's arithmetic can differ between CPU models.
+          case "$RUNNER_OS" in
+            Linux) CPU="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')" ;;
+            macOS) CPU="$(sysctl -n machdep.cpu.brand_string)" ;;
+            Windows) CPU="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1).Name')" ;;
+          esac
+          echo "CPU: $CPU"
+          echo "$CPU" | tr -d '\r' > "$T/vectors/cpu.txt"
+          cp "$T/vectors/cpu.txt" "$T/cpu.txt"
+
+      - name: Index the same folder with the jina code model
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRYBE_NO_AUTO_DAEMON: "1"
+        run: |
+          T="$RUNNER_TEMP"
+          [ "$RUNNER_OS" = "Windows" ] && T="$(cygpath -m "$T")"
+          export SCRYBE_DATA_DIR="$T/jina-data"
+          mkdir -p "$SCRYBE_DATA_DIR"
+          unset ORT_DYLIB_PATH
+          "$B/scrybe-rs$EXT" project list > /dev/null
+          node -e 'const f=process.argv[1],fs=require("fs"),c=JSON.parse(fs.readFileSync(f,"utf8"));c.embedding_presets.jina={provider:"local",model:"jinaai/jina-embeddings-v2-base-code"};c.assignments.code_preset="jina";fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n")' "$SCRYBE_DATA_DIR/config.json"
+          "$B/scrybe-rs$EXT" project add --id vec
+          "$B/scrybe-rs$EXT" source add -P vec -S primary --type code --root "$T/vec-repo"
+          mkdir -p "$T/jina"
+          cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/cpu.txt" "$T/jina/"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jina-${{ matrix.name }}
+          path: ${{ runner.temp }}/jina
+          retention-days: 7
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
         with:
@@ -298,11 +331,19 @@ jobs:
           pattern: vectors-*
           path: ${{ runner.temp }}/vectors
 
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: jina-*
+          path: ${{ runner.temp }}/vectors
+
       - name: Compare stored vectors across systems
         working-directory: ${{ runner.temp }}
         run: |
           npm install --no-save --no-audit --no-fund @lancedb/lancedb@0.37.1 > /dev/null
-          node "$GITHUB_WORKSPACE/rust/ci/vector-compare.mjs" "$RUNNER_TEMP/vectors" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "e5:" | tee -a "$GITHUB_STEP_SUMMARY"
+          node "$GITHUB_WORKSPACE/rust/ci/vector-compare.mjs" "$RUNNER_TEMP/vectors" vectors- | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "jina:" | tee -a "$GITHUB_STEP_SUMMARY"
+          node "$GITHUB_WORKSPACE/rust/ci/vector-compare.mjs" "$RUNNER_TEMP/vectors" jina- | tee -a "$GITHUB_STEP_SUMMARY"
 
   npm-packages:
     # The npm packages: `scrybe-cli` with its launcher, and one package per platform from the archives above.
