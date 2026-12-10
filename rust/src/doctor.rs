@@ -1458,13 +1458,31 @@ async fn repair(store: Store) {
         println!("No projects registered.");
         return;
     }
-    let to_migrate: Vec<String> = projects.iter().flat_map(|p| p.sources.iter().filter(|s| s.table_name.as_deref().is_some_and(crate::store::needs_migration)).map(move |s| format!("{}/{}", p.id, s.source_id))).collect();
+    let to_migrate = crate::migrate::pending(None, None);
     if !to_migrate.is_empty() {
         println!("\n{} source(s) need chunk-ID migration:", to_migrate.len());
-        for t in &to_migrate {
-            println!("  {t}");
+        for e in &to_migrate {
+            println!("  {}/{}", e.project, e.source);
         }
-        println!("Chunk-ID migration is not available in this build; a full reindex of each source (scrybe index -P <id> -S <id> --full) upgrades it.");
+        let prompt = "Migrate now? [y/N] ";
+        // Without a terminal the answer is no, and the scan below starts on the prompt's line.
+        let confirmed = if std::io::stdin().is_terminal() {
+            ops::confirm(prompt).unwrap_or(false)
+        } else {
+            print!("{prompt}");
+            false
+        };
+        if confirmed {
+            for e in &to_migrate {
+                println!("  Migrating {}/{}...", e.project, e.source);
+                let line = match crate::migrate::migrate_table(&store, &e.table, &e.project, &e.source, crate::migrate::VALIDATION_SAMPLE, &mut |_, _| {}).await {
+                    crate::migrate::Outcome::Ok(n) => format!("ok: {n} rows rehashed"),
+                    crate::migrate::Outcome::Skipped(reason) => format!("skipped: {reason}"),
+                    crate::migrate::Outcome::Failed(reason) => format!("failed: {reason}"),
+                };
+                println!("    {line}");
+            }
+        }
     }
 
     println!("\nScanning for corrupt indices...");

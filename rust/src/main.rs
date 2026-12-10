@@ -25,6 +25,7 @@ mod lifecycle;
 mod locks;
 mod manage;
 mod mcp;
+mod migrate;
 mod mcp_config;
 mod mcp_http;
 mod model;
@@ -135,6 +136,8 @@ enum Command {
     },
     /// Diagnose scrybe configuration and data integrity
     Doctor(doctor::DoctorArgs),
+    /// Migrate indexed sources to the current chunk-ID scheme
+    Migrate(migrate::MigrateArgs),
     /// Manage the background scrybe daemon
     Daemon {
         #[command(subcommand)]
@@ -345,6 +348,7 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::Status(args) => status::status(store, args).await,
         Command::Init { register_only } => Box::pin(onboarding::run_wizard(store, register_only)).await,
         Command::Doctor(args) => Box::pin(doctor::doctor(store, args)).await,
+        Command::Migrate(args) => Box::pin(migrate::run(store, args)).await,
         Command::Ignore { action } => ops::ignore(action),
         Command::Daemon { action } => ops::daemon(store, action).await,
         Command::Search(SearchArgs { kind: Some(SearchKind::Code { query, project_id, branch, .. }), .. }) => {

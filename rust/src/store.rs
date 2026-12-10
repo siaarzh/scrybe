@@ -28,17 +28,15 @@ pub fn db_path() -> PathBuf {
 
 /// Mirrors `needsMigration`: no sidecar, a string marker, or an older scheme all count.
 pub fn needs_migration(table: &str) -> bool {
-    // Nothing written yet, or a rebuild that failed: there is nothing to migrate.
-    if !db_path().join(format!("{table}.lance")).exists() {
-        return false;
-    }
     let path = db_path().join(format!("{table}-meta.json"));
-    let Ok(text) = std::fs::read_to_string(path) else { return true };
+    // Neither table nor sidecar: nothing was written yet, so there is nothing to migrate.
+    let Ok(text) = std::fs::read_to_string(path) else { return db_path().join(format!("{table}.lance")).exists() };
     let Ok(meta) = serde_json::from_str::<serde_json::Value>(&text) else { return true };
+    // `scheme < 2` as JavaScript compares it: a missing field or an object is NaN, so never older.
     match meta.get("chunk_id_scheme") {
-        Some(v) if v.is_string() => true,
-        Some(v) => v.as_i64().unwrap_or(0) < CURRENT_CHUNK_ID_SCHEME,
-        None => true,
+        Some(serde_json::Value::String(_) | serde_json::Value::Null | serde_json::Value::Bool(_)) => true,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|n| n < CURRENT_CHUNK_ID_SCHEME as f64),
+        _ => false,
     }
 }
 
@@ -82,7 +80,16 @@ impl Row<'_> {
     pub fn string_or_empty(&self, name: &str) -> String {
         self.opt_string(name).unwrap_or_default()
     }
-    fn opt_string(&self, name: &str) -> Option<String> {
+    /// The cell as floats, whatever list type holds it; `None` for a missing column or a null.
+    pub fn vector(&self, name: &str) -> Option<Vec<f32>> {
+        let col = self.col(name)?;
+        if col.is_null(self.i) {
+            return None;
+        }
+        let list = col.as_any().downcast_ref::<FixedSizeListArray>()?.value(self.i);
+        Some(list.as_any().downcast_ref::<Float32Array>()?.values().to_vec())
+    }
+    pub(crate) fn opt_string(&self, name: &str) -> Option<String> {
         let col = self.col(name)?;
         if col.is_null(self.i) {
             return None;
@@ -259,7 +266,7 @@ fn uuids_in_manifest(buf: &[u8]) -> Vec<String> {
     out
 }
 
-fn code_schema(dimensions: i32) -> Arc<Schema> {
+pub(crate) fn code_schema(dimensions: i32) -> Arc<Schema> {
     let text = |n: &str| Field::new(n, DataType::Utf8, false);
     Arc::new(Schema::new(vec![
         text("chunk_id"),
@@ -274,7 +281,7 @@ fn code_schema(dimensions: i32) -> Arc<Schema> {
     ]))
 }
 
-fn knowledge_schema(dimensions: i32) -> Arc<Schema> {
+pub(crate) fn knowledge_schema(dimensions: i32) -> Arc<Schema> {
     let text = |n: &str| Field::new(n, DataType::Utf8, false);
     let mut fields: Vec<Field> = ["chunk_id", "project_id", "source_id", "item_path", "item_url", "item_type", "author", "timestamp", "content", "state", "labels", "assignees", "milestone", "confidential"].iter().map(|n| text(n)).collect();
     fields.push(Field::new("vector", DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), dimensions), false));
@@ -726,6 +733,35 @@ impl Store {
     pub async fn plain_query(&self, table: &Table, where_: &str, limit: usize) -> Result<Rows> {
         let stream = table.query().only_if(where_).limit(limit).execute().await?;
         Ok(Rows { batches: stream.try_collect().await? })
+    }
+
+    /// Every row, or the first `limit`, in storage order.
+    pub async fn scan(&self, table: &Table, limit: Option<usize>) -> Result<Rows> {
+        let query = match limit {
+            Some(n) => table.query().limit(n),
+            None => table.query(),
+        };
+        Ok(Rows { batches: query.execute().await?.try_collect().await? })
+    }
+
+    pub async fn table_names(&self) -> Result<Vec<String>> {
+        Ok(self.conn().await?.table_names().execute().await?)
+    }
+
+    /// Drops the table and nothing else: its sidecar stays.
+    pub async fn drop_lance_table(&self, name: &str) -> Result<()> {
+        self.tables.lock().unwrap().remove(name);
+        self.has_vector_index.lock().unwrap().remove(name);
+        self.invalidate_health(name);
+        Ok(self.conn().await?.drop_table(name, &[]).await?)
+    }
+
+    /// A new table holding `batch`, counted once to make sure it opens.
+    pub async fn create_from(&self, name: &str, batch: RecordBatch) -> Result<()> {
+        let table = self.conn().await?.create_table(name, batch).execute().await?;
+        let _ = table.count_rows(None).await?;
+        self.tables.lock().unwrap().insert(name.to_string(), table);
+        Ok(())
     }
 }
 

@@ -6547,3 +6547,130 @@ describe("the init command", () => {
     assert.match(r.stdout, /First-run wizard/);
   });
 });
+
+describe("the migrate command", () => {
+  let w, lance, arrow, before0;
+  const secondary = { source_id: "secondary", source_config: { type: "code", root_path: "", languages: [] } };
+  const tableOf = (id) => JSON.parse(readFileSync(join(w.data, "projects.json"), "utf8"))[0].sources.find((s) => s.source_id === id).table_name;
+  const sidecar = (id) => { try { return readFileSync(join(w.data, "lancedb", `${tableOf(id)}-meta.json`), "utf8"); } catch { return null; } };
+  const tags = (id) => { const db = new DatabaseSync(join(w.data, "branch-tags.db"), { readOnly: true }); try { return db.prepare("SELECT chunk_id FROM branch_tags WHERE source_id = ? ORDER BY chunk_id").all(id).map((r) => r.chunk_id); } finally { db.close(); } };
+  const rows = async (id) => {
+    const t = await (await lance.connect(join(w.data, "lancedb"))).openTable(tableOf(id));
+    return { columns: (await t.schema()).fields.map((f) => f.name), rows: (await t.query().toArray()).map((r) => ({ ...r, vector: Array.from(r.vector) })).sort(byId) };
+  };
+  // Puts a code table back in the layout written before v0.31: `file_path`, ids without the path, tags to match.
+  const oldLayout = async (id, meta) => {
+    const { createHash } = await import("node:crypto");
+    const { Schema, Field, Utf8, Int32, Float32, FixedSizeList } = arrow;
+    const now = await rows(id);
+    const oldId = (r) => createHash("sha256").update(`demo\0${id}\0${r.language}\0${r.content}`).digest("hex");
+    const text = (n) => new Field(n, new Utf8(), false);
+    const schema = new Schema([text("chunk_id"), text("project_id"), text("file_path"), text("content"), new Field("start_line", new Int32(), false), new Field("end_line", new Int32(), false), text("language"), text("symbol_name"), new Field("vector", new FixedSizeList(8, new Field("item", new Float32(), false)), false)]);
+    const db = await lance.connect(join(w.data, "lancedb"));
+    await db.dropTable(tableOf(id));
+    await db.createTable(tableOf(id), now.rows.map((r) => ({ chunk_id: oldId(r), project_id: r.project_id, file_path: r.item_path, content: r.content, start_line: r.start_line, end_line: r.end_line, language: r.language, symbol_name: r.symbol_name, vector: Float32Array.from(r.vector) })), { schema });
+    const bt = new DatabaseSync(join(w.data, "branch-tags.db"));
+    for (const r of now.rows) bt.prepare("UPDATE branch_tags SET chunk_id = ? WHERE source_id = ? AND chunk_id = ?").run(oldId(r), id, r.chunk_id);
+    bt.close();
+    const path = join(w.data, "lancedb", `${tableOf(id)}-meta.json`);
+    if (meta === null) rmSync(path, { force: true }); else writeFileSync(path, JSON.stringify(meta, null, 2) + "\n");
+  };
+  const progress = (label, n) => `  ${label}...${Array.from({ length: n }, (_, i) => `\r  ${label}... ${i + 1}/${n} rows`).join("")}\n`;
+
+  before(async () => {
+    w = await makeWorld({ extraSources: [secondary] });
+    const projects = JSON.parse(readFileSync(join(w.data, "projects.json"), "utf8"));
+    projects[0].sources[1].source_config.root_path = w.repo;
+    writeFileSync(join(w.data, "projects.json"), JSON.stringify(projects, null, 2));
+    await w.index("--full");
+    const r = await w.cli("index", "-P", "demo", "-S", "secondary", "--full");
+    assert.equal(r.status, 0, r.stderr);
+    lance = await lanceModule();
+    const nm = process.env.SCRYBE_CONTRACT_NODE_MODULES ?? (CLI[1]?.endsWith("index.js") ? join(CLI[1], "..", "..", "..") : null);
+    try { arrow = await import(pathToFileURL(join(nm, "apache-arrow/Arrow.node.mjs")).href); } catch { arrow = null; }
+  });
+  after(() => w.stop());
+
+  test("with every table on the current scheme there is nothing to do", async () => {
+    const r = await w.cli("migrate");
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, "All sources are on the current chunk-ID scheme. Nothing to migrate.\n", ""]);
+  });
+
+  test("several sources need it: without --all they are listed and nothing changes", async (t) => {
+    if (!lance || !arrow) return t.skip("no LanceDB module to write an old table with: set SCRYBE_CONTRACT_NODE_MODULES");
+    before0 = { primary: await rows("primary"), secondary: await rows("secondary"), tagsPrimary: tags("primary"), tagsSecondary: tags("secondary") };
+    await oldLayout("primary", null);
+    await oldLayout("secondary", { chunk_id_scheme: "1→2-migrating" });
+    const r = await w.cli("migrate");
+    assert.deepEqual([r.status, r.stderr], [0, ""]);
+    assert.equal(r.stdout, "2 source(s) need migration. Use --all to migrate all, or --source-id to select one:\n  demo/primary  (no scheme metadata (pre-v0.31))\n  demo/secondary  (scheme 1→2-migrating)\n\nRun `scrybe migrate --all` to migrate all, or specify --project-id and --source-id.\n");
+    assert.equal(sidecar("primary"), null);
+    assert.deepEqual((await rows("primary")).columns.includes("file_path"), true);
+  });
+
+  test("a search on a table left on the old scheme says to migrate", async (t) => {
+    if (!before0) return t.skip("no old table");
+    const r = await w.cli("search", "code", "-P", "demo", "frobnicate");
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /scrybe migrate --source-id primary --project-id demo/);
+  });
+
+  test("with no terminal and no --yes it lists them and stops with code 1", async (t) => {
+    if (!before0) return t.skip("no old table");
+    const r = await w.cli("migrate", "--all");
+    assert.deepEqual([r.status, r.stdout, r.stderr], [1, "\n2 source(s) to migrate:\n  demo/primary  (no scheme metadata (pre-v0.31))\n  demo/secondary  (scheme 1→2-migrating)\n", "\n[scrybe] Non-interactive input. Use --yes to confirm non-interactively.\n"]);
+    assert.equal(sidecar("primary"), null);
+  });
+
+  test("doctor --repair with no terminal takes the migration prompt as no and goes on to its scan", async (t) => {
+    if (!before0) return t.skip("no old table");
+    const home = join(w.dir, "home-repair");
+    mkdirSync(home, { recursive: true });
+    const r = await w.cliWith({ HOME: home, USERPROFILE: home }, "doctor", "--repair");
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.startsWith("\n2 source(s) need chunk-ID migration:\n  demo/primary\n  demo/secondary\nMigrate now? [y/N] \nScanning for corrupt indices...\n"), r.stdout);
+    assert.equal(sidecar("primary"), null);
+  });
+
+  test("--source-id with --yes migrates that one: today's ids, columns and tags come back, vectors kept", async (t) => {
+    if (!before0) return t.skip("no old table");
+    const r = await w.cli("migrate", "--source-id", "primary", "--yes");
+    const n = before0.primary.rows.length;
+    assert.deepEqual([r.status, r.stderr], [0, ""]);
+    assert.equal(r.stdout, `\n1 source(s) to migrate:\n  demo/primary  (no scheme metadata (pre-v0.31))\n\nMigrating...\n${progress("demo/primary", n)}    Done: ${n} rows rehashed.\n\nMigrated 1 source(s). Search will now use the current chunk-ID scheme.\n`);
+    assert.deepEqual(await rows("primary"), before0.primary);
+    assert.deepEqual(tags("primary"), before0.tagsPrimary);
+    assert.equal(sidecar("primary"), '{\n  "chunk_id_scheme": 2,\n  "chunk_id_scheme_introduced_in": "0.31.0",\n  "dedup_done": true,\n  "item_path_rewrite_done": true\n}\n');
+  });
+
+  test("--all --yes picks up a run that stopped part-way", async (t) => {
+    if (!before0) return t.skip("no old table");
+    const r = await w.cli("migrate", "--all", "--yes");
+    const n = before0.secondary.rows.length;
+    assert.deepEqual([r.status, r.stderr], [0, ""]);
+    assert.equal(r.stdout, `\n1 source(s) to migrate:\n  demo/secondary  (scheme 1→2-migrating)\n\nMigrating...\n${progress("demo/secondary", n)}    Done: ${n} rows rehashed.\n\nMigrated 1 source(s). Search will now use the current chunk-ID scheme.\n`);
+    assert.deepEqual(await rows("secondary"), before0.secondary);
+    assert.deepEqual(tags("secondary"), before0.tagsSecondary);
+    assert.equal(w.logged("migration.restart_detected").length, 1);
+    const s = await w.cli("search", "code", "-P", "demo", "frobnicate");
+    assert.equal(s.status, 0, s.stderr);
+    assert.match(s.stdout, /src\/widget\.ts/);
+  });
+
+  test("a table whose stored ids fit no known scheme is refused, and stays refused", async (t) => {
+    if (!before0) return t.skip("no old table");
+    await oldLayout("primary", { chunk_id_scheme: 1 });
+    const t0 = await (await lance.connect(join(w.data, "lancedb"))).openTable(tableOf("primary"));
+    await t0.update({ where: "true", values: { chunk_id: "0".repeat(64) } });
+    const fail = "    Failed: Pre-migration validation failed: chunk_id mismatch: stored=000000000000… expected=";
+    const r = await w.cli("migrate", "--yes");
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.startsWith(fail), r.stderr);
+    assert.ok(r.stderr.endsWith("… (table may have been written by a different scheme). Run `scrybe doctor --repair` or `scrybe reindex --full` to recover.\n\n1 source(s) failed. Run 'scrybe doctor --repair' for recovery options.\n"), r.stderr);
+    assert.equal(sidecar("primary"), '{\n  "chunk_id_scheme": "validation_failed"\n}\n');
+    const again = await w.cli("migrate", "--yes");
+    assert.equal(again.status, 1);
+    assert.match(again.stdout, /\(scheme validation_failed\)/);
+    assert.equal(again.stderr, "    Failed: Pre-migration validation previously failed for this table. Run `scrybe doctor --repair` or `scrybe reindex --full` to recover.\n\n1 source(s) failed. Run 'scrybe doctor --repair' for recovery options.\n");
+  });
+});
