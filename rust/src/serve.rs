@@ -1359,6 +1359,13 @@ pub async fn serve(store: Store) -> Result<()> {
         prediction[k] = v.clone();
     }
     jobs::diag(prediction);
+    if let Some(stats) = crate::doctor::cgroup_stats() {
+        let mut line = json!({ "level": "info", "event": "daemon.memory-cap.cgroup-stats" });
+        for (k, v) in stats.as_object().into_iter().flatten() {
+            line[k] = v.clone();
+        }
+        jobs::diag(line);
+    }
     record_panics();
     daemon_log::open();
     raise_handle_limit();

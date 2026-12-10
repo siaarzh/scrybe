@@ -896,6 +896,38 @@ fn cgroup_limit(pid: i64) -> Value {
     }
 }
 
+/// `readCgroupMemoryStats`: this process's own cgroup v2 memory counters, or None when none can be read.
+pub(crate) fn cgroup_stats() -> Option<Value> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.split('\n').find_map(|l| l.strip_prefix("0::")).map(str::trim).filter(|p| !p.is_empty())?.to_string();
+    let read = |file: &str| std::fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}")).ok();
+    let (max, current, events) = (read("memory.max"), read("memory.current"), read("memory.events"));
+    if max.is_none() && current.is_none() && events.is_none() {
+        return None;
+    }
+    // `Number("")` is 0.
+    let number = |s: &str| if s.is_empty() { Some(0.0) } else { s.parse::<f64>().ok().filter(|n| n.is_finite()) };
+    let mut counts = serde_json::Map::new();
+    for line in events.as_deref().unwrap_or("").split('\n') {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(raw)) = (parts.next(), parts.next()) else { continue };
+        let name = match key {
+            "high" => "high",
+            "max" => "max",
+            "oom_kill" => "oomKill",
+            _ => continue,
+        };
+        if let Some(n) = number(raw) {
+            counts.insert(name.into(), json!(n as u64));
+        }
+    }
+    let current = current.and_then(|c| number(c.trim())).map(|n| json!(n as u64));
+    Some(json!({ "cgroupPath": path, "memoryMax": max.map(|m| m.trim().to_string()), "memoryCurrent": current, "events": counts }))
+}
+
 /// `checkDaemonMemoryContainment`: what is true of a running daemon, or what would be of the next one.
 fn memory_cap_check() -> Check {
     let (id, title) = ("daemon.memory_cap", "Memory containment");
