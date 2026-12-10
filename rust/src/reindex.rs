@@ -66,7 +66,7 @@ pub(crate) fn progress_line(lead: String) -> Option<ProgressSink> {
         match p {
             Progress::Scan(n) => print!("\r{lead}Scanning... {n} files"),
             Progress::Embed(n) => print!("\r{lead}Embedding... {n} chunks"),
-            Progress::Download(_) => return,
+            _ => return,
         }
         let _ = std::io::stdout().flush();
     })))
@@ -86,6 +86,7 @@ async fn via_server(port: u16, a: &IndexArgs, project: &str, source: Option<&str
     if let Some(c) = given(&a.content_ref) {
         body.insert("contentRef".into(), json!(c));
     }
+    body.insert("priority".into(), json!("on_demand"));
     let sent = post(port, "/kick", &Value::Object(body)).await?;
     let Some(job) = sent["jobs"].get(0).filter(|j| j.is_object()) else { anyhow::bail!("Daemon returned no job") };
     let id = job["jobId"].as_str().unwrap_or("").to_string();
@@ -136,6 +137,16 @@ async fn via_server(port: u16, a: &IndexArgs, project: &str, source: Option<&str
             "cancelled" => {
                 println!("\nCancelled.");
                 return Ok(0);
+            }
+            "deferred_memory" => {
+                println!();
+                eprintln!("Set aside: the daemon's memory was high. It will run again after the daemon restarts, as a new job.");
+                return Ok(1);
+            }
+            "interrupted" => {
+                println!();
+                eprintln!("Interrupted: {}", row["error_message"].as_str().unwrap_or("the daemon restarted"));
+                return Ok(1);
             }
             _ => {}
         }

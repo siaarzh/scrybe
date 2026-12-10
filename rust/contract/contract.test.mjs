@@ -1317,7 +1317,7 @@ describe("the daemon commands", () => {
     await until(async () => (await w.cli("jobs", "--running")).stdout === "No jobs found.\n", 60_000, "the refresh job");
 
     r = await w.cliLive("daemon", "kick", "--project-id", "demo", "--source-id", "primary");
-    assert.deepEqual([r.status, r.stderr], [0, "[deprecated] 'daemon kick' renamed to 'daemon refresh'; will be removed in v1.0\n"]);
+    assert.deepEqual([r.status, r.stderr], [0, ""]);
     assert.match(JSON.parse(r.stdout).jobs[0].jobId, /^[0-9a-f]{8}$/);
     r = await w.cliLive("daemon", "kick", "-P", "demo");
     assert.deepEqual([r.status, r.stdout, r.stderr], [1, "", "error: unknown option '-P'\n"]);
@@ -6832,5 +6832,144 @@ describe("index coverage", () => {
     assert.equal(status.coverage.find((e) => e.branch === w.main).state, "interrupted");
     assert.deepEqual((await rpc("status", { tree: { project_id: "demo", source_id: "issues" } })).coverage_tree, { error: "The coverage tree view is for code sources only" });
     assert.ok(!("coverage_tree" in (await rpc("status", {}))));
+  });
+});
+
+describe("work a restart cut off", () => {
+  let w, c, base, release;
+  const GAVE_UP = "interrupted by daemon restart; not re-queued after repeated interruptions";
+  const db = (f) => {
+    const d = new DatabaseSync(join(w.data, "branch-tags.db"));
+    try { return f(d); } finally { d.close(); }
+  };
+  const row = (id) => { const r = db((d) => d.prepare("SELECT * FROM jobs WHERE job_id=?").get(id)); return r && { ...r }; };
+  const leave = (id, status, extra = {}) => db((d) => {
+    const r = { job_id: id, project_id: "demo", source_id: "primary", mode: "incremental", status, queued_at: Date.now() - 60_000, origin: "daemon", type: "reindex", ...extra };
+    d.prepare(`INSERT INTO jobs (${Object.keys(r).join(",")}) VALUES (${Object.keys(r).map(() => "?").join(",")})`).run(...Object.values(r));
+  });
+  const kick = async (body) => (await (await fetch(`${base}/kick`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: "demo", sourceId: "primary", ...body }) })).json()).jobs[0];
+  const ended = (id) => until(() => { const r = row(id); return r && !["queued", "running"].includes(r.status) && r; }, 30_000, `job ${id} to end`);
+  const start = async () => { ({ c, base } = await startedServer(w)); };
+  // Holds the embedder, so a job stays running until `free()`.
+  const hold = () => { w.fake.gate.hold = new Promise((r) => { release = r; }); };
+  const free = () => { release?.(); w.fake.gate.hold = null; };
+  // A job that stays at its first request to the embedder. No file changes, so the watcher adds none of its own.
+  const busy = async (body) => {
+    hold();
+    const job = await kick({ branch: "side", mode: "full", ...body });
+    await until(() => w.fake.gate.waiting > 0, 10_000, "the job to embed");
+    return job;
+  };
+  const change = (n) => writeFileSync(join(w.repo, "src/changing.ts"), `export function changing${n}() { return ${n}; }\n`);
+
+  before(async () => { w = await makeWorld({ serverEnv: { SCRYBE_HOST_BRAKE: "0" } }); await w.cli("projects"); await w.index("--full"); });
+  after(async () => { free(); await w.stop(); });
+
+  test("runs again when the next server starts, once for each piece of work", async () => {
+    leave("cut-1", "running");
+    leave("cut-2", "paused", { requeue_attempt: 1 });
+    leave("memory", "deferred_memory", { branch: "side", content_ref: "side", requeue_attempt: 2 });
+    leave("other", "running", { origin: "cli", branch: "cli" });
+    leave("no-source", "queued", { source_id: "gone" });
+    await start();
+    const [event] = w.logged("jobs.reconciled");
+    const { interrupted, cancelled, requeued, requeuedJobIds, requeueSkipped } = event.detail;
+    assert.deepEqual({ interrupted, cancelled, requeued, requeueSkipped }, { interrupted: 5, cancelled: 0, requeued: 2, requeueSkipped: 0 });
+    const again = [];
+    for (const id of requeuedJobIds) again.push(await ended(id));
+    const seen = again.map((r) => [r.status, r.branch, r.content_ref, r.requeue_attempt, r.mode]).sort((x, y) => x[3] - y[3] || (x[1] === null ? -1 : 1));
+    assert.deepEqual(seen, [["done", null, null, 2, "incremental"], ["done", "side", "side", 2, "incremental"]]);
+    assert.equal(row("memory").error_message, "deferred for memory; re-queued after daemon restart");
+    assert.deepEqual([row("cut-2").status, row("cut-2").error_message], ["interrupted", "interrupted by daemon restart"]);
+    await w.killServer();
+  });
+
+  test("is given up on after two more tries, for background requests only", async () => {
+    db((d) => d.exec("DELETE FROM jobs"));
+    leave("dying", "running", { requeue_attempt: 2 });
+    await start();
+    assert.deepEqual([row("dying").status, row("dying").error_message], ["interrupted", GAVE_UP]);
+    assert.equal(w.logged("jobs.reconciled").at(-1).detail.requeueSkipped, 1);
+    const dropped = await kick({});
+    assert.deepEqual(dropped, { jobId: "dying", projectId: "demo", sourceId: "primary", branch: "HEAD", status: "rejected", duplicateOfPending: false, quarantined: true });
+    await kick({});
+    const warned = w.logged("watcher.event").filter((e) => e.detail.quarantinedBy === "dying");
+    assert.equal(warned.length, 1, "said once");
+    assert.deepEqual(warned[0].detail, { phase: "queue", dropped: true, contentRef: null, quarantinedBy: "dying", reason: "daemon restarts kept interrupting this work; background runs resume after a successful run or in 6 hours" });
+    const asked = await kick({ manual: true });
+    assert.notEqual(asked.status, "rejected");
+    assert.equal((await ended(asked.jobId)).status, "done");
+    assert.notEqual((await kick({})).status, "rejected", "a run that finished lifts it");
+    await until(() => w.idleQueue(), 30_000, "the queue to empty");
+  });
+
+  test("a request folds into a waiting run of the same work", async () => {
+    const first = await busy({ priority: "on_demand" });
+    const second = await kick({});
+    assert.deepEqual([second.status, second.queuePosition, second.duplicateOfPending], ["queued", 0, false], "a running job covers nothing");
+    const third = await kick({});
+    assert.deepEqual([third.jobId, third.status, third.queuePosition, third.duplicateOfPending], [second.jobId, "queued", 0, true]);
+    const full = await kick({ mode: "full" });
+    assert.notEqual(full.jobId, second.jobId);
+    assert.equal((await kick({ mode: "full" })).jobId, full.jobId);
+    const viaTool = (await c.call("reindex_source", { project_id: "demo", source_id: "primary" })).value;
+    assert.deepEqual([viaTool.job_id, viaTool.duplicate_of_pending], [second.jobId, true]);
+    const state = (await c.call("reindex_status", { job_id: first.jobId })).value;
+    assert.equal(state.priority, "on_demand");
+    assert.deepEqual([state.files_total, state.files_done, state.chunks_embedded], [3, 0, 0]);
+    free();
+    for (const id of [first.jobId, second.jobId, full.jobId]) assert.equal((await ended(id)).status, "done");
+    const r = row(first.jobId);
+    assert.deepEqual([r.files_total, r.files_done], [3, 3]);
+    assert.ok(r.chunks_embedded >= 3);
+  });
+
+  test("the command following a job says when it was set aside or interrupted", async () => {
+    for (const [status, error, said] of [["deferred_memory", null, "Set aside: the daemon's memory was high. It will run again after the daemon restarts, as a new job.\n"], ["interrupted", "why not", "Interrupted: why not\n"], ["interrupted", null, "Interrupted: the daemon restarted\n"]]) {
+      const first = await busy({});
+      const following = w.cliLive("index", "-P", "demo", "-S", "primary", "--content-ref", "HEAD");
+      const waiting = await until(() => db((d) => d.prepare("SELECT job_id FROM jobs WHERE status='queued' AND content_ref='HEAD'").get()), 10_000, "the followed job");
+      db((d) => d.prepare("UPDATE jobs SET status=?, error_message=? WHERE job_id=?").run(status, error, waiting.job_id));
+      const r = await following;
+      assert.deepEqual([r.status, r.stderr], [1, said]);
+      free();
+      await ended(first.jobId);
+      await until(() => w.idleQueue(), 30_000, "the queue to empty");
+    }
+  });
+
+  test("a paused job is listed as running, with its reason", async () => {
+    leave("held", "paused", { pause_reason: "heat", paused_at: 5, started_at: 4 });
+    const listed = (await c.call("list_jobs", { status: "paused" })).value;
+    assert.deepEqual(listed.jobs.map((j) => [j.job_id, j.status, j.pause_reason, j.paused_at, j.files_total]), [["held", "paused", "heat", 5, null]]);
+    const { runningJobs } = await (await fetch(`${base}/status`)).json();
+    assert.deepEqual(runningJobs, [{ job_id: "held", project_id: "demo", source_id: "primary", mode: "incremental", started_at: 4, phase: null, status: "paused", pause_reason: "heat" }]);
+    assert.deepEqual((await c.call("queue_status", {})).value.running.map((j) => j.job_id), ["held"]);
+    const text = await w.cli("job", "list");
+    assert.match(text.stdout, /^\[held\] demo \| reindex \| paused \(heat\) \| /m);
+  });
+
+  test("a rebuild whose server is killed is resumed by the next server", async () => {
+    db((d) => d.exec("DELETE FROM jobs"));
+    const cut = await busy({});
+    await w.killServer();
+    free();
+    const marks = () => ({ ...db((d) => d.prepare("SELECT last_indexed_sha AS sha, full_started_at IS NOT NULL AS started, full_wiped_at IS NOT NULL AS wiped FROM branch_state WHERE branch='side'").get()) });
+    assert.deepEqual(marks(), { sha: "", started: 1, wiped: 1 });
+    await start();
+    assert.equal(row(cut.jobId).status, "interrupted");
+    const [id] = w.logged("jobs.reconciled").at(-1).detail.requeuedJobIds;
+    const again = await ended(id);
+    assert.deepEqual([again.status, again.mode, again.branch, again.requeue_attempt], ["done", "incremental", "side", 1]);
+    assert.deepEqual(marks(), { sha: w.git("rev-parse", "side"), started: 0, wiped: 0 });
+    assert.equal((await c.call("lookup_symbol", { project_id: "demo", symbol_name: "onlyOnTheSideBranch", branch: "side" })).value.length, 1);
+  });
+
+  test("what the server starts by itself is recorded too", async () => {
+    const before = db((d) => d.prepare("SELECT COUNT(*) AS n FROM jobs").get().n);
+    change(7);
+    const own = await until(() => { const r = db((d) => d.prepare("SELECT * FROM jobs ORDER BY queued_at DESC, rowid DESC LIMIT 1").get()); return db((d) => d.prepare("SELECT COUNT(*) AS n FROM jobs").get().n) > before && r; }, 30_000, "the watcher's job");
+    assert.deepEqual([own.origin, own.source_id, own.mode, own.type], ["daemon", null, "incremental", "reindex"]);
+    assert.equal((await ended(own.job_id)).status, "done");
   });
 });

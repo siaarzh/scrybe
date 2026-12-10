@@ -40,7 +40,7 @@ pub struct Options {
     pub progress: Option<ProgressSink>,
 }
 
-/// `onScanProgress`, `onEmbedProgress` and `onDownloadProgress`, as one callback.
+/// `onScanProgress`, `onEmbedProgress`, `onProgress` and `onDownloadProgress`, as one callback.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Progress {
     /// Files scanned so far.
@@ -49,6 +49,12 @@ pub enum Progress {
     Embed(usize),
     /// First-use model download, 0 to 99.
     Download(u8),
+    /// Embedding begins, with this many files to do.
+    Start { files: usize },
+    /// Files and chunks done so far, after each batch.
+    Batch { files: usize, chunks: usize },
+    /// Embedding is over.
+    End { files: usize, chunks: usize },
 }
 
 #[derive(Clone)]
@@ -349,6 +355,7 @@ impl Run<'_> {
             self.prepared += chunks.len();
         }
         self.options.report(Progress::Embed(self.prepared));
+        self.options.report(Progress::Batch { files: self.seen_files.len(), chunks: self.prepared });
         self.bytes_embedded += batch_bytes;
         self.records.embedded(chunk_count, batch_started.elapsed(), self.prepared);
         self.phase.add_work(&[
@@ -575,6 +582,7 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         .sum();
     stale_phase.set_work(json!({ "files_to_reindex": to_index.len(), "files_to_remove": to_remove.len(), "known_chunk_ids": known.len(), "bytes_to_read": bytes_to_read }));
     stale_phase.end(Outcome::Ok);
+    options.report(Progress::Start { files: to_index.len() });
 
     let ceiling = env_int("SCRYBE_EMBED_BATCH_SIZE").map_or(100, |n| n as usize);
     let delay_ms = env_int("SCRYBE_EMBED_BATCH_DELAY_MS").map_or(0, |n| n as u64);
@@ -645,6 +653,7 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         return Err(e);
     }
 
+    options.report(Progress::End { files: run.seen_files.len(), chunks: run.prepared });
     // Files that produced no chunks still get a hash, or every run re-marks them.
     let zero_chunk_files = to_index.iter().filter(|p| !run.seen_files.contains(*p)).count();
     run.phase.set_work(json!({ "zero_chunk_files": zero_chunk_files }));

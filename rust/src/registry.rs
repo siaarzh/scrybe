@@ -116,7 +116,8 @@ fn load() -> Option<Vec<Value>> {
     Some(list)
 }
 
-fn load_projects() -> Option<Vec<Project>> {
+/// `None` when projects.json exists and can't be read as a list.
+pub fn load_projects() -> Option<Vec<Project>> {
     Some(load()?.iter().filter_map(Project::from_json).collect())
 }
 
@@ -132,10 +133,6 @@ pub fn read_projects() -> Result<Option<Vec<Project>>> {
     load_projects().context("projects.json can't be read as a list").map(Some)
 }
 
-/// Project ids, or `None` when projects.json exists and can't be read as a list.
-pub fn project_ids_if_readable() -> Option<Vec<String>> {
-    Some(load()?.iter().filter_map(|p| p["id"].as_str().map(String::from)).collect())
-}
 
 pub fn get_project(id: &str) -> Option<Project> {
     list_projects().into_iter().find(|p| p.id == id)

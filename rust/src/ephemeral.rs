@@ -32,7 +32,7 @@ async fn wait_for(queue: &Arc<Queue>, job: &str, limit: Duration) -> Option<Valu
     let mut row = queue.rows.get(job);
     while Instant::now() < deadline {
         row = queue.rows.get(job);
-        if row.as_ref().is_some_and(|r| matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled"))) || queue.is_stopped() {
+        if row.as_ref().is_some_and(|r| matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled" | "deferred_memory" | "interrupted"))) || queue.is_stopped() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -49,17 +49,21 @@ pub async fn index_branch(queue: &Arc<Queue>, a: &Value, refuse: impl FnOnce() -
     let (label, content_ref) = plan(text(a, "branch"), a["label"].as_str());
     refuse()?;
     let started = now_ms();
-    let submitted = queue.submit(Request { project: project.to_string(), source: Some(source.to_string()), branch: Some(label.clone()), content_ref: Some(content_ref), ..Default::default() });
+    let submitted = queue.submit(Request { project: project.to_string(), source: Some(source.to_string()), branch: Some(label.clone()), content_ref: Some(content_ref), on_demand: true, ..Default::default() });
     if submitted.status == "rejected" {
         bail!("Daemon returned no job");
     }
     let row = wait_for(queue, &submitted.job_id, Duration::from_secs(600)).await;
     let Some(row) = row else { bail!("Job '{}' status unavailable", submitted.job_id) };
-    if matches!(row["status"].as_str(), Some("queued" | "running")) && queue.is_stopped() {
+    if matches!(row["status"].as_str(), Some("queued" | "running" | "paused")) && queue.is_stopped() {
         bail!("the server stopped before job '{}' ended", submitted.job_id);
     }
-    if row["status"] == "failed" {
-        bail!("{}", row["error_message"].as_str().map_or_else(|| format!("index_ephemeral failed for label '{label}'"), String::from));
+    let status = row["status"].as_str().unwrap_or("");
+    if matches!(status, "failed" | "cancelled") {
+        bail!("{}", row["error_message"].as_str().map_or_else(|| format!("index_ephemeral {status} for label '{label}'"), String::from));
+    }
+    if status != "done" {
+        return Ok(unfinished(&label, &submitted.job_id, now_ms() - started, &row));
     }
     let duration = match (row["started_at"].as_i64(), row["finished_at"].as_i64()) {
         (Some(s), Some(f)) => f - s,
@@ -67,6 +71,28 @@ pub async fn index_branch(queue: &Arc<Queue>, a: &Value, refuse: impl FnOnce() -
     };
     // Per-task chunk counts aren't kept for a job, so both stay 0 as they do today.
     Ok(json!({ "label": label, "chunks_new": 0, "chunks_reused": 0, "duration_ms": duration }))
+}
+
+/// The answer for a job that didn't finish, which never looks like one that did.
+fn unfinished(label: &str, job: &str, duration: i64, row: &Value) -> Value {
+    let mut out = json!({ "label": label, "chunks_new": 0, "chunks_reused": 0, "duration_ms": duration, "job_id": job, "status": row["status"] });
+    let message = match row["status"].as_str().unwrap_or("") {
+        "paused" => {
+            if !row["pause_reason"].is_null() {
+                out["pause_reason"] = row["pause_reason"].clone();
+            }
+            return out;
+        }
+        "deferred_memory" => "The job was set aside because the daemon's memory was high; it will run again after the daemon restarts, as a new job.".to_string(),
+        "interrupted" => row["error_message"].as_str().unwrap_or("The job was interrupted by a daemon restart.").to_string(),
+        other => {
+            let state = if other == "queued" { "queued" } else { "running" };
+            out["status"] = json!(state);
+            format!("Still {state} after 10 minutes; poll reindex_status with job_id.")
+        }
+    };
+    out["message"] = json!(message);
+    out
 }
 
 /// What `drop_ephemeral` settles before any gc: the ids, and whether the label held rows.

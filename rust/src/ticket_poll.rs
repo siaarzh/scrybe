@@ -295,16 +295,17 @@ impl TicketPoller {
         }
     }
 
-    /// Queues one incremental run and waits for it to leave the queue. Only a full queue is an error here.
+    /// Queues one incremental run. Only a full queue is an error here.
     fn poll(&self, p: &Poller) -> Result<(), String> {
-        let sub = self.queue.submit(Request { project: p.project.clone(), source: Some(p.source.clone()), automatic: true, ..Default::default() });
-        if sub.status == "rejected" {
+        let sub = self.queue.submit(Request { project: p.project.clone(), source: Some(p.source.clone()), ..Default::default() });
+        if sub.queue_full() {
             return Err(self.queue.full());
         }
-        while self.queue.is_waiting(&sub.job_id) {
-            std::thread::sleep(Duration::from_millis(200));
+        let mut detail = json!({ "phase": "ticket-poller", "sourceId": p.source, "enqueued": sub.dropped.is_none() });
+        if let Some(why) = sub.dropped {
+            detail["dropped"] = json!(why.as_str());
         }
-        self.emit("info", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "enqueued": true }));
+        self.emit("info", &p.project, detail);
         if std::env::var("SCRYBE_DEBUG_TICKET_POLLER").as_deref() == Ok("1") {
             self.emit("info", &p.project, json!({ "phase": "ticket-poller.tick", "sourceId": p.source, "host": p.host }));
         }

@@ -56,7 +56,7 @@ pub async fn remove_project(queue: &Arc<Queue>, id: &str) -> Result<usize> {
 /// `cancelJobsForProject`: running jobs are told to stop, then every open row is closed.
 fn cancel_jobs(queue: &Arc<Queue>, project: &str) -> usize {
     let open = queue.rows.open_jobs(project);
-    for (job, _) in open.iter().filter(|(_, status)| status == "running") {
+    for (job, _) in open.iter().filter(|(_, status)| status == "running" || status == "paused") {
         queue.cancel(job, None);
     }
     open.iter().filter(|(job, _)| queue.rows.cancel_removed(job)).count()

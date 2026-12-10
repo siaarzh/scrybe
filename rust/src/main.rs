@@ -39,6 +39,7 @@ mod prompt;
 mod registry;
 mod rss_guard;
 mod reindex;
+mod requeue;
 mod rerank;
 mod scan;
 mod schema;

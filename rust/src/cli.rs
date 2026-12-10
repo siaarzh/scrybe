@@ -368,9 +368,10 @@ pub(crate) async fn source_inner(store: Store, action: SourceAction) -> Result<(
                 if let Some(name) = check {
                     source_add::warn_if_server_lacks(&name, referenced_before);
                 }
-                let sent = post(port, "/kick", &json!({ "projectId": project_id, "sourceId": source_id, "mode": "incremental" })).await?;
+                let sent = post(port, "/kick", &json!({ "projectId": project_id, "sourceId": source_id, "mode": "incremental", "manual": true })).await?;
                 let Some(job) = sent["jobs"][0]["jobId"].as_str() else { bail!("Daemon returned no job") };
-                say(&format!("Added source '{source_id}' to project '{project_id}' — reindex job: {job}"));
+                let outcome = if sent["jobs"][0]["status"] == "rejected" { source_add::QUEUE_FULL.to_string() } else { format!("reindex job: {job}") };
+                say(&format!("Added source '{source_id}' to project '{project_id}' — {outcome}"));
                 return Ok(());
             }
             let queue = queue_of(store)?;

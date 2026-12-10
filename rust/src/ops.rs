@@ -84,7 +84,7 @@ pub enum DaemonAction {
         #[arg(long)]
         watch: bool,
     },
-    /// [deprecated] Use: scrybe daemon refresh
+    /// Background reindex trigger used by git hooks (people should use: scrybe daemon refresh)
     Kick {
         #[arg(long = "project-id", value_name = "id")]
         project_id: Option<String>,
@@ -574,12 +574,15 @@ async fn stop(force: bool) -> Result<()> {
     Ok(())
 }
 
-async fn refresh(project_id: Option<String>, source_id: Option<String>, branch: Option<String>, mode: String) -> Result<()> {
+async fn refresh(project_id: Option<String>, source_id: Option<String>, branch: Option<String>, mode: String, manual: bool) -> Result<()> {
     let Some((_, port)) = pidfile().filter(|(_, port)| *port > 0) else {
         eprintln!("Daemon is not running (no pidfile or port not yet bound).");
         std::process::exit(1);
     };
     let mut body = serde_json::Map::new();
+    if manual {
+        body.insert("manual".into(), json!(true));
+    }
     for (key, value) in [("projectId", given(&project_id)), ("sourceId", given(&source_id)), ("branch", given(&branch)), ("mode", Some(mode.as_str()).filter(|m| !m.is_empty()))] {
         if let Some(v) = value {
             body.insert(key.into(), json!(v));
@@ -789,11 +792,9 @@ pub async fn daemon(store: Store, action: DaemonAction) {
         DaemonAction::Restart { force } => finish_start(restart(store, force).await),
         DaemonAction::Status { watch } => old_status(watch).await,
         DaemonAction::Stop { force } => stop(force).await,
-        DaemonAction::Refresh { project_id, source_id, branch, mode } => refresh(project_id, source_id, branch, mode).await,
-        DaemonAction::Kick { project_id, source_id, branch, mode } => {
-            crate::legacy::warn_deprecated("daemon kick", "daemon refresh");
-            refresh(project_id, source_id, branch, mode).await
-        }
+        DaemonAction::Refresh { project_id, source_id, branch, mode } => refresh(project_id, source_id, branch, mode, true).await,
+        // Git hooks call this one, so it counts as background work.
+        DaemonAction::Kick { project_id, source_id, branch, mode } => refresh(project_id, source_id, branch, mode, false).await,
         DaemonAction::Up { verbose } => up(verbose).await,
     });
 }

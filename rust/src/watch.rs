@@ -161,7 +161,7 @@ fn watcher_event(ctx: &Ctx, level: &str, project: &str, detail: serde_json::Valu
 
 fn enqueue(ctx: &Ctx, project: &str) {
     if !ctx.stopped() {
-        ctx.queue.submit(Request { project: project.to_string(), automatic: true, ..Default::default() });
+        ctx.queue.submit(Request { project: project.to_string(), ..Default::default() });
     }
 }
 
@@ -445,7 +445,7 @@ fn poll_project(ctx: &Ctx, project: &str, source: &str, root: &Path, warned: &mu
     if !git::run_with_timeout(root, &["fetch", "origin", "--prune", "--quiet"], Duration::from_secs(120)) {
         return Err(format!("git fetch failed for {project}"));
     }
-    let (mut changed, mut out_of_band) = (vec![], 0);
+    let (mut changed, mut deltas, mut out_of_band) = (vec![], 0, 0);
     for branch in &pinned {
         if ctx.stopped() {
             return Ok(());
@@ -458,6 +458,8 @@ fn poll_project(ctx: &Ctx, project: &str, source: &str, root: &Path, warned: &mu
             continue;
         };
         let last = ctx.queue.rows.last_indexed_sha(project, source, branch);
+        // A full run still going has no recorded commit either.
+        let never_finished = last.is_none();
         match last {
             // A full run that never finished leaves the same shape; that one is run again, not stamped.
             None if indexed.contains(branch) && !ctx.queue.rows.full_unfinished(project, source, branch) => {
@@ -472,17 +474,20 @@ fn poll_project(ctx: &Ctx, project: &str, source: &str, root: &Path, warned: &mu
             }
             _ => {}
         }
-        let sub = ctx.queue.submit(Request { project: project.to_string(), source: Some(source.to_string()), branch: Some(branch.clone()), content_ref: Some(remote), automatic: true, ..Default::default() });
-        if sub.status == "rejected" {
+        let sub = ctx.queue.submit(Request { project: project.to_string(), source: Some(source.to_string()), branch: Some(branch.clone()), content_ref: Some(remote), skip_if_active: never_finished, ..Default::default() });
+        if sub.queue_full() {
             return Err(ctx.queue.full());
         }
-        changed.push(branch.clone());
+        deltas += 1;
+        if sub.dropped.is_none() {
+            changed.push(branch.clone());
+        }
     }
     if !changed.is_empty() {
         watcher_event(ctx, "info", project, json!({ "phase": "fetch-poller", "shaChanged": changed }));
     }
     if std::env::var("SCRYBE_DEBUG_FETCH_POLLER").as_deref() == Ok("1") {
-        watcher_event(ctx, "info", project, json!({ "phase": "fetch-poller.tick", "branchesPolled": pinned.len(), "deltasFound": changed.len(), "outOfBandDetected": out_of_band }));
+        watcher_event(ctx, "info", project, json!({ "phase": "fetch-poller.tick", "branchesPolled": pinned.len(), "deltasFound": deltas, "outOfBandDetected": out_of_band }));
     }
     Ok(())
 }

@@ -180,7 +180,7 @@ async fn reindex(store: &Store, project: &str, source: &Source, label: &str, fie
         match p {
             Progress::Scan(n) => print!("\r  {line}... scanning {n} files"),
             Progress::Embed(n) => print!("\r  {line}... embedding {n} chunks"),
-            Progress::Download(_) => return,
+            _ => return,
         }
         let _ = std::io::stdout().flush();
     }));

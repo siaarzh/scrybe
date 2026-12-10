@@ -22,6 +22,7 @@ use crate::mcp::{self, Answer, Failed, Reason};
 use crate::mcp_http;
 use crate::ops::DRAINING;
 use crate::registry;
+use crate::requeue;
 use crate::span::Span;
 use crate::store::Store;
 use crate::source_add;
@@ -478,7 +479,18 @@ impl Daemon {
                 })
             })
             .collect();
-        let running: Vec<Value> = self.queue.rows.list(Some("running"), None).unwrap_or_default().iter().map(|r| json!({ "job_id": r["job_id"], "project_id": r["project_id"], "source_id": r["source_id"], "mode": r["mode"], "started_at": r["started_at"], "phase": r["phase"] })).collect();
+        let running: Vec<Value> = ["running", "paused"]
+            .into_iter()
+            .flat_map(|status| self.queue.rows.list(Some(status), None).unwrap_or_default())
+            .map(|r| {
+                let mut job = json!({ "job_id": r["job_id"], "project_id": r["project_id"], "source_id": r["source_id"], "mode": r["mode"], "started_at": r["started_at"], "phase": r["phase"] });
+                if r["status"] == "paused" {
+                    job["status"] = r["status"].clone();
+                    job["pause_reason"] = r["pause_reason"].clone();
+                }
+                job
+            })
+            .collect();
         let lifecycle = self.lifecycle.lock().unwrap();
         json!({
             "version": VERSION,
@@ -518,12 +530,15 @@ impl Daemon {
         let jobs: Vec<Value> = ids
             .into_iter()
             .map(|project| {
-                let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: text("branch"), content_ref: text("contentRef"), full, ..Default::default() });
+                let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: text("branch"), content_ref: text("contentRef"), full, on_demand: body["priority"] == "on_demand", manual: body["manual"] == true, ..Default::default() });
                 let mut job = json!({ "jobId": r.job_id, "projectId": project, "sourceId": source.clone().unwrap_or_else(|| "all".into()), "branch": text("branch").unwrap_or_else(|| "HEAD".into()), "status": r.status });
                 if let Some(q) = r.queue_position {
                     job["queuePosition"] = json!(q);
                 }
                 job["duplicateOfPending"] = json!(r.duplicate_of_pending);
+                if r.dropped == Some(jobs::Dropped::Quarantined) {
+                    job["quarantined"] = json!(true);
+                }
                 job
             })
             .collect();
@@ -540,7 +555,7 @@ impl Daemon {
             anyhow::bail!(jobs::FULL_NEEDS_SOURCES);
         }
         self.refuse_if_draining()?;
-        let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: a["branch"].as_str().map(String::from), content_ref: a["content_ref"].as_str().map(String::from), full, ..Default::default() });
+        let r = self.queue.submit(Request { project: project.clone(), source: source.clone(), branch: a["branch"].as_str().map(String::from), content_ref: a["content_ref"].as_str().map(String::from), full, on_demand: true, ..Default::default() });
         let mut out = json!({ "job_id": r.job_id, "status": r.status, "project_id": project });
         if let Some(s) = source {
             out["source_id"] = json!(s);
@@ -845,8 +860,8 @@ impl Daemon {
         let cap = cap.unwrap_or_else(|| Duration::from_millis(crate::jsstr::env_int("SCRYBE_DAEMON_SHUTDOWN_MAX_WAIT_MS").map_or(30 * 60 * 1000, |n| n as u64)));
         let begun = Instant::now();
         loop {
-            let active = self.queue.active_count();
-            match drain_step(begun.elapsed(), active, self.queue.active_reindexes(), cap) {
+            let (active, indexing) = self.queue.blocking_counts();
+            match drain_step(begun.elapsed(), active, indexing, cap) {
                 Drain::Wait => tokio::time::sleep(Duration::from_millis(200)).await,
                 Drain::Done => break,
                 Drain::GiveUp => {
@@ -1295,12 +1310,19 @@ fn record_panics() {
     }));
 }
 
-/// `reconcileJobsAtStartup`: a failure is reported and the server goes on.
-fn close_orphaned_jobs(queue: &Queue, cutoff: i64) {
-    match queue.rows.reconcile(cutoff, registry::project_ids_if_readable().as_deref()) {
+/// `reconcileJobsAtStartup`: jobs left behind are closed and run again. A failure is reported and the server goes on.
+fn close_orphaned_jobs(queue: &Arc<Queue>, cutoff: i64) {
+    match requeue::reconcile(&queue.rows, cutoff, registry::load_projects().as_deref()) {
         Err(e) => daemon_log::line(&format!("[scrybe daemon] job reconciliation failed: {e:#}")),
         Ok(r) if r.interrupted + r.cancelled > 0 => {
-            let detail = json!({ "interrupted": r.interrupted, "cancelled": r.cancelled, "sampleJobIds": r.sample, "cutoffMs": cutoff });
+            let again: Vec<String> = r
+                .again
+                .into_iter()
+                .map(|a| queue.submit(Request { project: a.project, source: a.source, branch: a.branch, content_ref: a.content_ref, full: a.full, requeue_attempt: Some(a.attempt), ..Default::default() }))
+                .filter(|s| s.status != "rejected")
+                .map(|s| s.job_id)
+                .collect();
+            let detail = json!({ "interrupted": r.interrupted, "cancelled": r.cancelled, "sampleJobIds": r.sample, "cutoffMs": cutoff, "requeued": again.len(), "requeuedJobIds": &again[..again.len().min(5)], "requeueSkipped": r.gave_up });
             queue.push(json!({ "ts": jobs::now_iso(), "level": "info", "event": "jobs.reconciled", "detail": detail }));
             jobs::diag(json!({ "level": "info", "event": "jobs.reconciled", "detail": detail }));
         }
@@ -1348,6 +1370,15 @@ pub async fn serve(store: Store) -> Result<()> {
     if let Some(cutoff) = owned_since {
         close_orphaned_jobs(&queue, cutoff);
     }
+    let pruned = queue.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = requeue::prune(&pruned.rows) {
+                daemon_log::line(&format!("[scrybe daemon] pruning old jobs failed: {e:#}"));
+            }
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
     let started_iso = jobs::now_iso();
     let pid = json!({ "pid": std::process::id(), "port": port, "startedAt": started_iso, "version": VERSION, "dataDir": data_dir().to_string_lossy(), "execPath": exec });
     std::fs::write(pidfile_path(), pid.to_string())?;

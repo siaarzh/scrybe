@@ -146,6 +146,8 @@
      "enum": [
       "queued",
       "running",
+      "paused",
+      "deferred_memory",
       "done",
       "failed",
       "cancelled",

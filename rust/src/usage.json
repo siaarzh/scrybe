@@ -180,7 +180,7 @@
     {"name": "up", "about": "Start the daemon if not running (idempotent, quiet by default)", "aliases": ["ensure-running"], "action": true,
      "options": [
       ["--verbose", false, "Print status to stdout"]]},
-    {"name": "kick", "about": "[deprecated] Use: scrybe daemon refresh", "hidden": true, "action": true,
+    {"name": "kick", "about": "Background reindex trigger used by git hooks (people should use: scrybe daemon refresh)", "hidden": true, "action": true,
      "options": [
       ["--project-id <id>", false, ""],
       ["--source-id <id>", false, ""],

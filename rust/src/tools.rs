@@ -470,8 +470,12 @@ pub fn format_jobs(jobs: &[Value], now: i64) -> String {
                     };
                 }
             }
+            let status = match (job["status"].as_str().unwrap_or(""), job["pause_reason"].as_str().filter(|r| !r.is_empty())) {
+                ("paused", Some(reason)) => format!("paused ({reason})"),
+                (status, _) => status.to_string(),
+            };
             let tail = if detail.is_empty() { String::new() } else { format!(" | {detail}") };
-            format!("[{}] {} | {kind} | {} | {elapsed}{tail}", job["job_id"].as_str().unwrap_or(""), job["project_id"].as_str().unwrap_or(""), job["status"].as_str().unwrap_or(""))
+            format!("[{}] {} | {kind} | {status} | {elapsed}{tail}", job["job_id"].as_str().unwrap_or(""), job["project_id"].as_str().unwrap_or(""))
         })
         .collect::<Vec<_>>()
         .join("\n")

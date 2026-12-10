@@ -168,6 +168,7 @@ impl Run<'_> {
             }
         }
         self.options.report(Progress::Embed(self.prepared));
+        self.options.report(Progress::Batch { files: self.seen_files.len(), chunks: self.prepared });
         save_hashes(&self.hash_path, &self.hashes)?;
         self.bytes_embedded += batch_bytes;
         self.records.embedded(chunk_count, batch_started.elapsed(), self.prepared);
@@ -319,6 +320,7 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
     }
     stale_phase.set_work(json!({ "files_to_reindex": to_index.len(), "files_to_remove": to_remove.len(), "known_chunk_ids": known.len(), "bytes_to_read": 0 }));
     stale_phase.end(Outcome::Ok);
+    options.report(Progress::Start { files: to_index.len() });
 
     let ceiling = env_int("SCRYBE_EMBED_BATCH_SIZE").map_or(100, |n| n as usize);
     let delay_ms = env_int("SCRYBE_EMBED_BATCH_DELAY_MS").map_or(0, |n| n as u64);
@@ -370,6 +372,7 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
         run.phase.end(Outcome::of(&e));
         return Err(e);
     }
+    options.report(Progress::End { files: run.seen_files.len(), chunks: run.prepared });
     run.phase.end(Outcome::Ok);
 
     if let Some(session) = &run.halving {

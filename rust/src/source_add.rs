@@ -122,13 +122,15 @@ pub async fn add(queue: &Arc<Queue>, a: &Value, refuse: impl FnOnce() -> Result<
     submit(queue, &text(a, "project_id").unwrap_or_default(), &text(a, "source_id").unwrap_or_default())
 }
 
+/// What is said of a saved source when the queue has no room for its first run.
+pub const QUEUE_FULL: &str = "Reindex not queued: the daemon queue is full. Run reindex_source later.";
+
 /// Queues the first run of a saved source.
 pub fn submit(queue: &Arc<Queue>, project: &str, source_id: &str) -> Result<Value> {
     let (project, source_id) = (project.to_string(), source_id.to_string());
-    let r = queue.submit(Request { project: project.clone(), source: Some(source_id.clone()), ..Default::default() });
+    let r = queue.submit(Request { project: project.clone(), source: Some(source_id.clone()), manual: true, ..Default::default() });
     if r.status == "rejected" {
-        let (pending, max) = queue.depth();
-        bail!("Queue at capacity ({pending}/{max})");
+        return Ok(json!({ "ok": true, "project_id": project, "source_id": source_id, "job_id": r.job_id, "status": "rejected", "message": QUEUE_FULL }));
     }
     let mut out = json!({ "ok": true, "project_id": project, "source_id": source_id, "job_id": r.job_id, "status": r.status });
     if let Some(q) = r.queue_position {
