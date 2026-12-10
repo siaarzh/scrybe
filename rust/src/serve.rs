@@ -1502,6 +1502,17 @@ pub async fn serve(store: Store) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn allowed(head: &str) -> bool {
+        refused_because(head).is_none()
+    }
+
+    #[test]
+    fn the_gate_names_why_it_refused() {
+        assert_eq!(refused_because("GET / HTTP/1.1"), Some("missing-host"));
+        assert_eq!(refused_because("GET / HTTP/1.1\r\nHost: evil.example"), Some("foreign-host"));
+        assert_eq!(refused_because("GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://x"), Some("origin-present"));
+    }
+
     #[test]
     fn the_gate_takes_loopback_only_and_no_browsers() {
         assert!(allowed("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5000"));
