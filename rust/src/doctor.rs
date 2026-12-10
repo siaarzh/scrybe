@@ -156,7 +156,7 @@ fn writable(path: &Path) -> bool {
 }
 
 /// What `readdirSync(dir, { recursive: true })` plus `statSync(...).size` adds up to.
-fn dir_size(dir: &Path) -> u64 {
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     entries
         .flatten()
@@ -981,44 +981,6 @@ fn locking_check(dir: &Path) -> Check {
     }
 }
 
-/// `getInstallStatus`: the method, when autostart is set up.
-pub(crate) fn install_method() -> Option<&'static str> {
-    if cfg!(windows) {
-        if run_quiet("schtasks", &["/query", "/tn", "scrybe-daemon", "/fo", "LIST"], Duration::from_secs(5)).is_some() {
-            return Some("windows-schtasks");
-        }
-        let reg = run_quiet("reg", &["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Scrybe"], Duration::from_secs(3));
-        return reg.map(|_| "windows-registry");
-    }
-    if cfg!(target_os = "macos") {
-        return home_dir().join("Library/LaunchAgents/com.scrybe.daemon.plist").exists().then_some("macos-launchd");
-    }
-    if systemd_user_available() {
-        let config_home = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home_dir().join(".config"), PathBuf::from);
-        return config_home.join("systemd/user/scrybe.service").exists().then_some("linux-systemd");
-    }
-    let crontab = run_quiet("crontab", &["-l"], Duration::from_secs(5)).unwrap_or_default();
-    crontab.contains("# scrybe-managed: do not edit this line").then_some("linux-cron")
-}
-
-/// `detectLinuxInitSystem() === "systemd"`: `systemctl --user status` exits below 4.
-fn systemd_user_available() -> bool {
-    use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("systemctl").args(["--user", "--no-pager", "status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
-    let end = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) => return s.code().is_some_and(|c| c < 4),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
 async fn daemon_checks(projects: &[registry::Project], checks: &mut Vec<Check>) {
     let pid_data = read_pidfile();
     let pid_text = |p: &Value| js_text(p.get("pid"));
@@ -1065,7 +1027,7 @@ async fn daemon_checks(projects: &[registry::Project], checks: &mut Vec<Check>) 
     checks.push(memory_cap_check());
 
     let container = ops::in_container();
-    let method = if container { None } else { install_method() };
+    let method = crate::autostart::status().map(|a| a.method);
     checks.push(match (container, method) {
         (true, _) => skip("daemon.always_on", SEC_DAEMON, "Always-on mode", "Containerized environment — not applicable"),
         (false, Some(m)) => ok("daemon.always_on", SEC_DAEMON, "Always-on mode", format!("Installed ({m})")).data(json!({ "method": m })),

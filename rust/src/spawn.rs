@@ -182,6 +182,16 @@ pub fn process_env_names(pid: i64) -> ProcessNames {
 
 const CAP_MARGIN_MB: i64 = 1024;
 
+/// The cap a server set up to start at login gets, in MB, 0 for none.
+pub fn configured_cap_mb() -> i64 {
+    let var = |name: &str| std::env::var(name).ok();
+    let (cap, warning) = cap_mb(var("SCRYBE_DAEMON_CGROUP_MAX_MB").as_deref(), var("SCRYBE_DAEMON_MAX_RSS_HARD_MB").as_deref());
+    if let Some(w) = warning {
+        eprint!("{w}");
+    }
+    cap
+}
+
 /// The cap in MB, 0 for none, and a warning when it had to be lifted above the in-process guard's ceiling.
 fn cap_mb(cap: Option<&str>, hard: Option<&str>) -> (i64, Option<String>) {
     let number = |raw: &str| parse_int(raw).filter(|n| n.is_finite()).map(|n| n as i64);

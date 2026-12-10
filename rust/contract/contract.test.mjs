@@ -1,7 +1,7 @@
 // Same call, same answer: every test here passes against today's TypeScript build, and is written so
 // the Rust build can be held to it. A tool a build doesn't have yet shows as skipped, not passed.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -7066,4 +7066,297 @@ describe("the indexing brake", () => {
     const [again] = w.logged("jobs.reconciled").at(-1).detail.requeuedJobIds;
     await reaches(again, "done");
   });
+});
+
+/** A scratch home with stand-ins for the system's own tools, so nothing on this machine is registered or changed. */
+function scratchHome(w) {
+  const home = join(w.dir, "home"), bin = join(w.dir, "bin"), log = join(w.dir, "tools.log"), cron = join(w.dir, "crontab.txt");
+  mkdirSync(home);
+  mkdirSync(bin);
+  const tool = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const note = `echo "\${0##*/} $*" >> "${log}"`;
+  tool("systemctl", `case "$*" in *" status") exit \${FAKE_SYSTEMD:-0};; esac\n${note}`);
+  tool("launchctl", note);
+  tool("crontab", `if [ "$1" = -l ]; then [ -f "${cron}" ] && cat "${cron}"; exit $?; fi\n[ -z "$FAKE_CRON_FAILS" ] || { echo "not allowed" >&2; exit 1; }\ncat "$1" > "${cron}"`);
+  const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), APPDATA: join(home, "AppData", "Roaming") };
+  if (process.platform !== "win32") env.PATH = `${bin}:${process.env.PATH}`;
+  const ran = () => {
+    const lines = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+    rmSync(log, { force: true });
+    return lines;
+  };
+  return { home, cron, env, ran, run: (...args) => w.cliWith(env, ...args), runWith: (extra, ...args) => w.cliWith({ ...env, ...extra }, ...args) };
+}
+
+const HOOKS = ["post-commit", "post-checkout", "post-merge", "post-rewrite"];
+const unix = process.platform !== "win32";
+
+describe("git hooks", () => {
+  let w, h, repo;
+  const hook = (name) => join(repo, ".git", "hooks", name);
+  const text = (name) => readFileSync(hook(name), "utf8");
+  before(async () => {
+    w = await makeWorld();
+    h = scratchHome(w);
+    repo = join(w.dir, "hooked");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    await w.cli("projects");
+  });
+  after(() => w.stop());
+
+  test("install adds one marked block to each hook, after what was there", async () => {
+    mkdirSync(join(repo, ".git", "hooks"));
+    writeFileSync(hook("post-merge"), "#!/bin/bash\necho mine");
+    writeFileSync(hook("post-checkout"), "\n \n");
+    const r = await h.run("hook", "install", "-P", "demo", "--repo", repo);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, `Installed hooks: ${HOOKS.join(", ")}\n`, ""]);
+    const block = /^# >>> scrybe >>>\n(?:node )?"[^"\n]+" daemon kick --project-id "demo" 2>\/dev\/null \|\| true\n# <<< scrybe <<<\n$/;
+    for (const name of HOOKS) {
+      const start = name === "post-merge" ? "#!/bin/bash\necho mine\n" : "#!/bin/sh\n";
+      assert.ok(text(name).startsWith(start), name);
+      assert.match(text(name).slice(start.length), block);
+      if (unix) assert.equal(statSync(hook(name)).mode & 0o777, 0o755);
+    }
+  });
+
+  test("a second install leaves the hooks that have it, and fills in a missing one", async () => {
+    rmSync(hook("post-rewrite"));
+    const before = text("post-commit");
+    const r = await h.run("hook", "install", "--project-id", "other", "--repo", repo);
+    assert.equal(r.stdout, "Installed hooks: post-rewrite\nAlready installed (skipped): post-commit, post-checkout, post-merge\n");
+    assert.equal(text("post-commit"), before);
+  });
+
+  test("an installed hook runs, with no server to tell", { skip: !unix && "needs a shell" }, async () => {
+    execFileSync(hook("post-commit"), { env: { ...w.env, ...h.env }, cwd: repo });
+  });
+
+  test("uninstall takes out the block alone and keeps a copy of each file", async () => {
+    const had = text("post-merge");
+    rmSync(hook("post-rewrite"));
+    const r = await w.cliAt(repo, "hook", "uninstall");
+    assert.equal(r.status, 0, r.stderr);
+    const lines = r.stdout.trim().split("\n");
+    const listed = (line) => line.slice(line.indexOf(": ") + 2).split(", ");
+    assert.deepEqual(listed(lines[0]).map((p) => realpathSync(p)), HOOKS.slice(0, 3).map((n) => realpathSync(hook(n))));
+    assert.match(lines[0], /^Removed scrybe block from: /);
+    assert.match(lines[1], /^Backups: /);
+    assert.equal(lines[2], "No scrybe block found in: post-rewrite");
+    const copies = listed(lines[1]);
+    for (const c of copies) assert.match(c, /post-[a-z]+\.scrybe-backup-\d{10}$/);
+    assert.equal(readFileSync(copies[2], "utf8"), had);
+    assert.equal(text("post-merge"), "#!/bin/bash\necho mine\n");
+    assert.equal(text("post-commit"), "#!/bin/sh\n");
+    const again = await h.run("hook", "uninstall", "--repo", repo);
+    assert.deepEqual([again.status, again.stdout], [0, `No scrybe block found in: ${HOOKS.join(", ")}\n`]);
+  });
+
+  test("install needs a project", async () => {
+    const r = await h.run("hook", "install", "--repo", repo);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /^error: required option '-P, --project-id <id>' not specified/);
+    assert.equal(text("post-commit"), "#!/bin/sh\n");
+  });
+});
+
+describe("starting at login", () => {
+  let w, h;
+  before(async () => {
+    w = await makeWorld();
+    h = scratchHome(w);
+    await h.run("projects");
+  });
+  after(() => w.stop());
+  const launcher = () => join(w.data, unix ? "daemon-autostart.sh" : "daemon-autostart.cmd");
+  const installedCheck = async (extra = {}) => {
+    const r = await h.runWith(extra, "doctor", "--json");
+    const c = JSON.parse(r.stdout).checks.find((x) => x.id === "daemon.installed");
+    return [c.status, c.data?.method];
+  };
+
+  test("a systemd user unit on Linux", { skip: process.platform !== "linux" && "Linux only" }, async () => {
+    const unit = join(h.home, ".config", "systemd", "user", "scrybe.service");
+    let r = await h.run("daemon", "uninstall");
+    assert.deepEqual([r.status, r.stdout, h.ran()], [0, "No autostart entry found.\n", []]);
+    r = await h.runWith({ SCRYBE_DAEMON_CGROUP_MAX_MB: "5000" }, "daemon", "install");
+    assert.deepEqual([r.status, r.stdout], [0, `Always-on enabled · linux-systemd\n  unit:   ${unit}\n`], r.stderr);
+    assert.deepEqual(h.ran(), ["systemctl --user daemon-reload", "systemctl --user enable --now scrybe.service"]);
+    const directives = () => readFileSync(unit, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+    const body = (cap) => ["[Unit]", "Description=Scrybe code indexer daemon", "After=network.target", "StartLimitIntervalSec=30", "StartLimitBurst=6", "[Service]", "Type=simple", `ExecStart=${launcher()}`, "Restart=on-failure", "RestartSec=5", "KillMode=process", ...cap, "[Install]", "WantedBy=default.target"];
+    assert.deepEqual(directives(), body(["MemoryMax=5000M", "MemorySwapMax=0"]));
+    assert.match(readFileSync(launcher(), "utf8"), /^#!\/bin\/sh\nexport SCRYBE_DAEMON_KEEP_ALIVE=1\nexec "[^"]+" (?:"[^"]+" )?daemon start\n$/);
+    assert.equal(statSync(launcher()).mode & 0o777, 0o755);
+    assert.deepEqual(await installedCheck(), ["ok", "linux-systemd"]);
+
+    r = await h.run("daemon", "install");
+    assert.deepEqual([r.status, r.stdout, h.ran()], [0, `Already installed (linux-systemd). Use --force to reinstall.\n  unit:   ${unit}\n`, []]);
+    r = await h.runWith({ SCRYBE_DAEMON_CGROUP_MAX_MB: "0" }, "daemon", "install", "--force");
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(directives(), body([]));
+    r = await h.runWith({ SCRYBE_DAEMON_CGROUP_MAX_MB: "2000", SCRYBE_DAEMON_MAX_RSS_HARD_MB: "3000" }, "daemon", "install", "--force");
+    assert.deepEqual(directives(), body(["MemoryMax=4024M", "MemorySwapMax=0"]));
+    h.ran();
+
+    r = await h.run("daemon", "uninstall");
+    assert.deepEqual([r.status, r.stdout], [0, "Always-on removed (linux-systemd)\n"]);
+    assert.deepEqual(h.ran(), ["systemctl --user disable --now scrybe.service", "systemctl --user daemon-reload"]);
+    assert.ok(!existsSync(unit));
+    assert.deepEqual(await installedCheck(), ["warn", undefined]);
+  });
+
+  test("a crontab line on Linux without systemd", { skip: process.platform !== "linux" && "Linux only" }, async () => {
+    const cron = { FAKE_SYSTEMD: "4" };
+    const entry = `@reboot ${launcher()} # scrybe-managed: do not edit this line`;
+    let r = await h.runWith(cron, "daemon", "install");
+    assert.deepEqual([r.status, r.stdout, readFileSync(h.cron, "utf8")], [0, "Always-on enabled · linux-cron\n", `\n${entry}\n`], r.stderr);
+    writeFileSync(h.cron, `5 4 * * * mine\n@reboot /old.sh # scrybe-managed: do not edit this line\n# end\n`);
+    r = await h.runWith(cron, "daemon", "install");
+    assert.equal(r.stdout, "Already installed (linux-cron). Use --force to reinstall.\n");
+    await h.runWith(cron, "daemon", "install", "--force");
+    assert.equal(readFileSync(h.cron, "utf8"), `5 4 * * * mine\n${entry}\n# end\n`);
+    r = await h.runWith(cron, "daemon", "uninstall");
+    assert.deepEqual([r.stdout, readFileSync(h.cron, "utf8")], ["Always-on removed (linux-cron)\n", "5 4 * * * mine\n# end\n"]);
+    r = await h.runWith({ ...cron, FAKE_CRON_FAILS: "1" }, "daemon", "install");
+    assert.deepEqual([r.status, r.stderr], [1, "Failed to install autostart: crontab write failed: not allowed\n"]);
+    assert.equal(readFileSync(h.cron, "utf8"), "5 4 * * * mine\n# end\n");
+    assert.deepEqual(h.ran(), []);
+  });
+
+  test("a launch agent on macOS", { skip: process.platform !== "darwin" && "macOS only" }, async () => {
+    const plist = join(h.home, "Library", "LaunchAgents", "com.scrybe.daemon.plist");
+    let r = await h.run("daemon", "install");
+    assert.deepEqual([r.status, r.stdout], [0, `Always-on enabled · macos-launchd\n  plist:  ${plist}\n`], r.stderr);
+    const gui = `gui/${process.getuid()}`;
+    assert.deepEqual(h.ran(), [`launchctl bootout ${gui} ${plist}`, `launchctl bootstrap ${gui} ${plist}`]);
+    assert.ok(readFileSync(plist, "utf8").includes(`<array>\n    <string>${launcher()}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>`));
+    execFileSync("plutil", ["-lint", plist]);
+    assert.deepEqual(await installedCheck(), ["ok", "macos-launchd"]);
+    r = await h.run("daemon", "uninstall");
+    assert.equal(r.stdout, "Always-on removed (macos-launchd)\n");
+    assert.deepEqual(h.ran(), [`launchctl bootout ${gui} ${plist}`]);
+    assert.ok(!existsSync(plist));
+  });
+
+  // Registers a real task, so only on a throwaway machine.
+  test("a scheduled task or the Run key on Windows", { skip: !(process.platform === "win32" && process.env.CI) && "Windows on CI only" }, async () => {
+    let r = await h.run("daemon", "install");
+    assert.equal(r.status, 0, r.stderr);
+    const method = /^Always-on enabled · (windows-schtasks|windows-registry)\n/.exec(r.stdout)?.[1];
+    assert.ok(method, r.stdout);
+    assert.match(readFileSync(launcher(), "utf8"), /^@echo off\r\nset SCRYBE_DAEMON_KEEP_ALIVE=1\r\n"[^"]+" (?:"[^"]+" )?daemon start\r\n$/);
+    assert.deepEqual(await installedCheck(), ["ok", method]);
+    r = await h.run("daemon", "uninstall");
+    assert.equal(r.stdout, `Always-on removed (${method})\n`);
+    assert.deepEqual(await installedCheck(), ["warn", undefined]);
+  });
+});
+
+describe("the uninstall command", () => {
+  let w, h, claude, codex, codexDir;
+  const hook = (name) => join(w.repo, ".git", "hooks", name);
+  before(async () => {
+    w = await makeWorld();
+    h = scratchHome(w);
+    claude = join(h.home, ".claude.json");
+    codexDir = join(h.home, ".codex");
+    codex = join(codexDir, "config.toml");
+    mkdirSync(codexDir);
+    mkdirSync(join(h.home, ".cursor"));
+    writeFileSync(claude, JSON.stringify({ a: 1.5, mcpServers: { x: { command: "x", args: [] }, scrybe: { command: "npx", args: ["-y"] }, y: {}, z: {} }, z: [] }));
+    writeFileSync(join(h.home, ".cursor", "mcp.json"), `{"mcpServers":{}}`);
+    writeFileSync(codex, `model = "m"\n\n\n\n[mcp_servers.scrybe]\ncommand = "npx"\nargs = ["-y", "mcp"]\n\n[mcp_servers.scrybe.env]\nA = "1"\n\n\n\n[other]\nb = 2\n`);
+    await h.run("hook", "install", "-P", "demo", "--repo", w.repo);
+    if (process.platform !== "win32") await h.run("daemon", "install");
+    h.ran();
+  });
+  after(() => w.stop());
+
+  const method = { linux: "linux-systemd", darwin: "macos-launchd" }[process.platform];
+  /** Text with what differs between runs and machines taken out. */
+  const plain = (s) => s.replaceAll(w.data, "<data>").replaceAll(h.home, "<home>").replaceAll(w.repo, "<repo>").replaceAll("\\", "/")
+    .replace(/ *→/g, " →").replace(/backup-\d{10}/g, "backup-N").replace(/PID \d+/g, "PID N").replace(/— [\d.]+ [KMG]B,/, "— SIZE,");
+  const planText = (daemon) => `
+Scrybe uninstall plan:
+
+  Daemon
+    ${daemon}
+
+  MCP entries to remove (2 client(s))
+    <home>/.claude.json → backup: <home>/.claude.json.scrybe-backup-N
+    <home>/.codex/config.toml → backup: <home>/.codex/config.toml.scrybe-backup-N
+
+  Git hook blocks to remove (1 repo(s), 4 hook file(s))
+${HOOKS.map((n) => `    <repo>/.git/hooks/${n} → backup: <repo>/.git/hooks/${n}.scrybe-backup-N\n`).join("")}
+  ${method ? `Always-on autostart entry to remove (${method})` : "Autostart         not installed"}
+
+  Data directory
+    <data> — SIZE, 1 project(s)
+    Will be deleted. This removes all indexes and credentials stored inside.
+`;
+
+  test("--dry-run shows the plan and changes nothing", async () => {
+    const before = [readFileSync(claude, "utf8"), readFileSync(codex, "utf8"), readFileSync(hook("post-commit"), "utf8")];
+    const r = await h.run("uninstall", "--dry-run");
+    assert.deepEqual([r.status, plain(r.stdout), r.stderr], [0, planText("○ Not running") + "\n[dry-run] No changes made.\n", ""]);
+    assert.deepEqual([readFileSync(claude, "utf8"), readFileSync(codex, "utf8"), readFileSync(hook("post-commit"), "utf8")], before);
+    assert.ok(existsSync(join(w.data, "projects.json")));
+    assert.deepEqual(h.ran(), []);
+  });
+
+  test("without a terminal it wants --yes", async () => {
+    const r = await h.run("uninstall");
+    assert.deepEqual([r.status, plain(r.stdout), r.stderr], [1, planText("○ Not running"), "\n[scrybe] Non-interactive input; pass --yes to skip confirmation.\n"]);
+    assert.ok(existsSync(join(w.data, "projects.json")));
+  });
+
+  test("a file it can't write stops it before anything is changed", { skip: (!unix || process.getuid() === 0) && "needs file modes" }, async () => {
+    chmodSync(claude, 0o444);
+    const r = await h.run("uninstall", "--yes");
+    chmodSync(claude, 0o644);
+    assert.deepEqual([r.status, plain(r.stderr)], [2, "\nPreflight failed:\n  ✗ MCP config not writable: <home>/.claude.json\n"]);
+    assert.ok(existsSync(join(w.data, "projects.json")));
+    assert.match(readFileSync(codex, "utf8"), /scrybe/);
+  });
+
+  test("--yes stops the server and removes everything, with a copy of each edited file", async () => {
+    const was = readFileSync(claude, "utf8");
+    const { c } = await startedServer(w);
+    const { pid } = w.pidfile();
+    const r = await h.run("uninstall", "-y");
+    c.close();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const skipped = readClients(r.stdout);
+    assert.equal(plain(r.stdout), planText("● Running (PID N) — will stop") + `
+Uninstall summary:
+  ✓ daemon: PID N (stopped (0 jobs cancelled))
+  ✓ mcp: <home>/.claude.json
+  - mcp: <home>/.cursor/mcp.json (no scrybe entry)
+  ✓ mcp: <home>/.codex/config.toml
+${skipped}  ✓ hooks: <repo> (4 hook(s) cleaned)
+${method ? `  ✓ autostart: ${method}\n` : ""}  ✓ dataDir: <data>
+
+Please verify these git hook files still work correctly:
+${HOOKS.map((n) => `  <repo>/.git/hooks/${n}\n`).join("")}
+Backups: 6 file(s) created with \`.scrybe-backup-N\` suffix.
+If anything breaks, restore the backup and open an issue at https://github.com/siaarzh/scrybe/issues
+
+Run \`npm uninstall -g scrybe-cli\` to remove the CLI binary.
+`);
+    assert.throws(() => process.kill(pid, 0));
+    assert.ok(!existsSync(w.data));
+    assert.equal(readFileSync(claude, "utf8"), JSON.stringify({ a: 1.5, mcpServers: { x: { command: "x", args: [] }, y: {}, z: {} }, z: [] }, null, 2) + "\n");
+    const copy = readdirSync(h.home).find((f) => f.startsWith(".claude.json.scrybe-backup-"));
+    assert.equal(readFileSync(join(h.home, copy), "utf8"), was);
+    // The table below it is left, as it always was.
+    assert.equal(readFileSync(codex, "utf8"), `model = "m"\n\n[mcp_servers.scrybe.env]\nA = "1"\n\n[other]\nb = 2\n`);
+    assert.equal(readFileSync(hook("post-commit"), "utf8"), "#!/bin/sh\n");
+    if (process.platform === "linux") assert.deepEqual(h.ran(), ["systemctl --user disable --now scrybe.service", "systemctl --user daemon-reload"]);
+  });
+
+  /** The two editor extensions' lines, whose folder depends on the system. */
+  const readClients = (out) => {
+    const lines = plain(out).split("\n").filter((l) => /^ {2}- mcp: .*(cline_mcp_settings|mcp_settings)\.json \(no scrybe entry\)$/.test(l));
+    assert.equal(lines.length, 2);
+    return lines.map((l) => l + "\n").join("");
+  };
 });

@@ -840,14 +840,23 @@ pub async fn run_wizard(store: crate::store::Store, register_only: bool) {
     // ── Autostart ──
     if crate::ops::in_container() {
         prompt::info("Containerized environment — daemon autostart skipped (daemon runs on-demand when an agent uses scrybe).");
-    } else if let Some(method) = crate::doctor::install_method() {
+    } else if let Some(method) = crate::autostart::status().map(|a| a.method) {
         prompt::info(&format!("Daemon autostart already configured ({method})."));
     } else {
         prompt::message("Background daemon — keep your index in sync automatically.\n\n  The daemon runs while your agent is using scrybe and stops ~10 min after you\n  close the agent. Files you change are re-indexed in the background.\n  The MCP shim (`scrybe mcp`) requires the daemon to be running.\n");
         let Some(always_on) = prompt::confirm("Register daemon autostart now? (lets the daemon start at login — no admin required)", true) else { return cancelled() };
         if always_on {
             let spin = prompt::Spinner::start("Registering daemon autostart...");
-            spin.stop("Could not register autostart: this build cannot register autostart yet\n  Continuing. Run `scrybe daemon install` to complete setup.");
+            match crate::autostart::install(false) {
+                Ok(a) => {
+                    let (state, at) = match crate::ops::started().await {
+                        Some((pid, port)) => ("started", format!("PID {pid} · port {port}")),
+                        None => ("NOT started", "not started — run `scrybe doctor`".into()),
+                    };
+                    spin.stop(&format!("Daemon autostart registered · {} · daemon {state} · {at}", a.method));
+                }
+                Err(e) => spin.stop(&format!("Could not register autostart: {e}\n  Continuing. Run `scrybe daemon install` to complete setup.")),
+            }
         } else {
             prompt::info("Autostart skipped. Run `scrybe daemon install` to set it up later.");
         }

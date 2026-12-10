@@ -104,7 +104,7 @@ fn now_ms() -> u128 {
 }
 
 /// `createBackup`: a copy at `<path>.scrybe-backup-<epoch seconds>`.
-fn create_backup(path: &Path) -> std::io::Result<PathBuf> {
+pub fn create_backup(path: &Path) -> std::io::Result<PathBuf> {
     let backup = PathBuf::from(format!("{}.scrybe-backup-{}", path.display(), now_ms() / 1000));
     std::fs::copy(path, &backup)?;
     Ok(backup)
@@ -129,6 +129,25 @@ pub fn apply(diff: &Diff) -> anyhow::Result<()> {
     } else {
         apply_json(path, &diff.proposed)
     }
+}
+
+/// Whether a client's config has a scrybe entry `uninstall` would take out.
+pub fn names_scrybe(file: &ConfigFile) -> bool {
+    read_entry(file).is_some()
+}
+
+/// `applyMcpRemove`.
+pub fn remove(file: &ConfigFile) -> anyhow::Result<()> {
+    create_backup(&file.path)?;
+    let text = String::from_utf8_lossy(&std::fs::read(&file.path)?).into_owned();
+    if file.kind == "codex" {
+        return atomic_write(&file.path, &without_toml(&text));
+    }
+    let Ok(mut raw) = crate::jsstr::parse_json(&text) else { return Ok(()) };
+    if let Some(Value::Object(servers)) = raw.get_mut("mcpServers") {
+        servers.shift_remove("scrybe");
+    }
+    atomic_write(&file.path, &(stringify(&raw) + "\n"))
 }
 
 // ─── JSON (Claude Code, Cursor, Cline, Roo Code) ─────────────────────────────
@@ -307,6 +326,19 @@ fn apply_toml(path: &Path, proposed: &Entry) -> anyhow::Result<()> {
         }
     };
     atomic_write(path, &updated)
+}
+
+/// `applyTomlRemove`: the scrybe table and the blank lines before it go. A table below it, such as its `env`, stays.
+fn without_toml(toml: &str) -> String {
+    let Some(at) = toml.find(HEADER) else { return toml.into() };
+    let left = format!("{}{}", toml[..at].trim_end_matches('\n'), &toml[block_end_replace(toml, at + HEADER.len())..]);
+    let mut out = String::with_capacity(left.len());
+    for c in left.chars() {
+        if c != '\n' || !out.ends_with("\n\n") {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `atomicWrite`: a uniquely named file beside the target, renamed over it.

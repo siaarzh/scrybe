@@ -1,5 +1,6 @@
 //! scrybe-rs: an unfinished Rust port of scrybe. Search over existing scrybe data.
 mod autogc;
+mod autostart;
 mod vecindex;
 mod brake;
 mod branches;
@@ -18,6 +19,7 @@ mod forgejo_issues;
 mod github_issues;
 mod gitlab_issues;
 mod http;
+mod hooks;
 mod host;
 mod index;
 mod index_ticket;
@@ -55,6 +57,7 @@ mod status;
 mod store;
 mod ticket_poll;
 mod tools;
+mod uninstall;
 mod usage;
 mod watch;
 
@@ -142,6 +145,13 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Migrate indexed sources to the current chunk-ID scheme
     Migrate(migrate::MigrateArgs),
+    /// Remove all scrybe data, MCP entries, and git hook blocks
+    Uninstall(uninstall::UninstallArgs),
+    /// Manage git hooks that notify the daemon on commit/checkout/merge
+    Hook {
+        #[command(subcommand)]
+        action: hooks::HookAction,
+    },
     /// Manage the background scrybe daemon
     Daemon {
         #[command(subcommand)]
@@ -354,6 +364,11 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::Doctor(args) => Box::pin(doctor::doctor(store, args)).await,
         Command::Migrate(args) => Box::pin(migrate::run(store, args)).await,
         Command::Ignore { action } => ops::ignore(action),
+        Command::Uninstall(args) => {
+            drop(store);
+            Box::pin(uninstall::run(args)).await;
+        }
+        Command::Hook { action } => cli::finish(hooks::run(action)),
         Command::Daemon { action } => ops::daemon(store, action).await,
         Command::Search(SearchArgs { kind: Some(SearchKind::Code { query, project_id, branch, .. }), .. }) => {
             let hits = tools::search_code(&store, &project_id, &query, CLI_SEARCH_TOP_K, branch.as_deref()).await.unwrap_or_else(|e| search_fail(e));

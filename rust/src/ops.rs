@@ -4,7 +4,7 @@ use crate::jobs::{diag, Queue};
 use crate::jsstr::js_trim;
 use crate::locks::{self, Lock};
 use crate::store::Store;
-use crate::{config, manage, registry, spawn, tools};
+use crate::{autostart, config, manage, registry, spawn, tools};
 use anyhow::{anyhow, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -95,6 +95,14 @@ pub enum DaemonAction {
         #[arg(long, value_name = "mode", default_value = "incremental")]
         mode: String,
     },
+    /// Register the daemon for autostart at login (always-on mode)
+    Install {
+        /// Reinstall even if already installed
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove daemon autostart entry (does not stop the daemon or delete data)
+    Uninstall,
     /// Start the daemon if not running (idempotent, quiet by default)
     #[command(visible_alias = "ensure-running")]
     Up {
@@ -735,6 +743,44 @@ async fn up(verbose: bool) -> Result<()> {
     Ok(())
 }
 
+fn install(force: bool) -> Result<()> {
+    if in_container() {
+        eprintln!("Container environment — autostart is not supported.");
+        std::process::exit(1);
+    }
+    let show = |headline: String, detail: Option<(&str, String)>| {
+        say(&headline);
+        if let Some((label, at)) = detail {
+            say(&format!("  {:<8}{at}", format!("{label}:")));
+        }
+    };
+    if let Some(a) = autostart::status().filter(|_| !force) {
+        show(format!("Already installed ({}). Use --force to reinstall.", a.method), a.detail);
+        return Ok(());
+    }
+    match autostart::install(force) {
+        Ok(a) => show(format!("Always-on enabled · {}", a.method), a.detail),
+        Err(e) => {
+            eprintln!("Failed to install autostart: {e}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+fn uninstall() -> Result<()> {
+    say(&autostart::uninstall()?.map_or("No autostart entry found.".into(), |m| format!("Always-on removed ({m})")));
+    Ok(())
+}
+
+/// The server's process and port once it answers, started if need be.
+pub(crate) async fn started() -> Option<(i64, i64)> {
+    match Box::pin(ensure_running(COLD_START_WAIT)).await {
+        Ok(false) => pidfile(),
+        _ => None,
+    }
+}
+
 /// `daemon start`: refuse if one runs, else serve in this terminal.
 async fn start(store: Store) -> Result<()> {
     if running().await.is_some() {
@@ -796,6 +842,8 @@ pub async fn daemon(store: Store, action: DaemonAction) {
         // Git hooks call this one, so it counts as background work.
         DaemonAction::Kick { project_id, source_id, branch, mode } => refresh(project_id, source_id, branch, mode, false).await,
         DaemonAction::Up { verbose } => up(verbose).await,
+        DaemonAction::Install { force } => install(force),
+        DaemonAction::Uninstall => uninstall(),
     });
 }
 
