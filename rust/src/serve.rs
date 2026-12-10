@@ -1183,6 +1183,31 @@ async fn handle(mut socket: TcpStream, d: Arc<Daemon>) -> Result<()> {
     }
 }
 
+/// `warnOldEnvVars`: names set in the shell or a client config that a release renamed, so the `.env` rewrite never saw them.
+fn warn_old_env_vars() {
+    const OLD: [(&str, &str); 10] = [
+        ("EMBEDDING_BASE_URL", "SCRYBE_CODE_EMBEDDING_BASE_URL"),
+        ("EMBEDDING_API_KEY", "SCRYBE_CODE_EMBEDDING_API_KEY"),
+        ("EMBEDDING_MODEL", "SCRYBE_CODE_EMBEDDING_MODEL"),
+        ("EMBEDDING_DIMENSIONS", "SCRYBE_CODE_EMBEDDING_DIMENSIONS"),
+        ("EMBED_BATCH_SIZE", "SCRYBE_EMBED_BATCH_SIZE"),
+        ("EMBED_BATCH_DELAY_MS", "SCRYBE_EMBED_BATCH_DELAY_MS"),
+        ("SCRYBE_TEXT_EMBEDDING_BASE_URL", "SCRYBE_KNOWLEDGE_EMBEDDING_BASE_URL"),
+        ("SCRYBE_TEXT_EMBEDDING_API_KEY", "SCRYBE_KNOWLEDGE_EMBEDDING_API_KEY"),
+        ("SCRYBE_TEXT_EMBEDDING_MODEL", "SCRYBE_KNOWLEDGE_EMBEDDING_MODEL"),
+        ("SCRYBE_TEXT_EMBEDDING_DIMENSIONS", "SCRYBE_KNOWLEDGE_EMBEDDING_DIMENSIONS"),
+    ];
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    for (old, new) in OLD {
+        if set(old) {
+            eprintln!("[scrybe] env var {old} is set with a pre-v0.29 name and will be ignored. Update your shell exports / MCP server config to {new}.");
+        }
+    }
+    if set("OPENAI_API_KEY") {
+        eprintln!("[scrybe] OPENAI_API_KEY fallback is removed. Set SCRYBE_CODE_EMBEDDING_API_KEY explicitly.");
+    }
+}
+
 /// `/events`: what happened since `since`, then everything new until the client leaves.
 async fn events(mut s: TcpStream, d: Arc<Daemon>, query: &str) -> Result<()> {
     let mut feed = d.queue.events.subscribe();
@@ -1366,6 +1391,7 @@ pub async fn serve(store: Store) -> Result<()> {
         }
         jobs::diag(line);
     }
+    warn_old_env_vars();
     record_panics();
     daemon_log::open();
     raise_handle_limit();
