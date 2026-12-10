@@ -757,6 +757,32 @@ describe("the startup sweep of leaked ephemeral labels", () => {
   });
 });
 
+describe("a fetch after a full build that never finished", () => {
+  const quick = { SCRYBE_DAEMON_NO_FETCH: "", SCRYBE_DAEMON_FETCH_ACTIVE_MS: "1000", SCRYBE_DAEMON_FETCH_IDLE_MS: "1000" };
+  let w;
+  before(async () => { w = await makeWorld({ serverEnv: quick, pinned: ["side"], withOrigin: true }); });
+  after(() => w.stop());
+  const marks = () => {
+    const d = new DatabaseSync(join(w.data, "branch-tags.db"));
+    try { return { ...d.prepare("SELECT last_indexed_sha AS sha, full_started_at IS NOT NULL AS started FROM branch_state WHERE branch='side'").get() }; } finally { d.close(); }
+  };
+
+  test("builds the branch again instead of marking it up to date", async (t) => {
+    const { c } = await startedServer(w);
+    if (!(await c.toolNames()).includes("gc")) return t.skip("not ported");
+    const side = w.originGit("rev-parse", "side");
+    await until(() => marks().sha === side, 60_000, "the pinned branch to be indexed");
+    await until(() => w.idleQueue(), 30_000, "the queue to settle");
+    await w.killServer();
+    const d = new DatabaseSync(join(w.data, "branch-tags.db"));
+    d.prepare("UPDATE branch_state SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=? WHERE branch='side'").run(Date.now());
+    d.close();
+    await startedServer(w);
+    // Stamping the fetched commit would leave the unfinished mark in place.
+    await until(() => { const m = marks(); return m.sha === side && m.started === 0; }, 60_000, "the branch to be built again");
+  });
+});
+
 // Its own world with the fetch poller off: every fetch rewrites FETCH_HEAD, and both builds start a job for that.
 describe("ignored files", () => {
   let w, c;
