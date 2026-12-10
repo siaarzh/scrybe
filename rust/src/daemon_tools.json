@@ -433,7 +433,7 @@
  },
  {
   "name": "add_source",
-  "description": "Add an indexable source to a project (code repo, GitLab/GitHub issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.",
+  "description": "Add an indexable source to a project (code repo, GitLab/GitHub/Forgejo issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.",
   "inputSchema": {
    "type": "object",
    "properties": {

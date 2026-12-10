@@ -44,19 +44,22 @@ impl ToolError {
         if m.contains("401") || low.contains("unauthorized") || low.contains("api key") || low.contains("apikey") || low.contains("api_key") || low.contains("api-key") {
             return json!({ "error": "Embedding API authentication failed. Check that SCRYBE_CODE_EMBEDDING_API_KEY is set correctly.", "error_type": "auth" });
         }
+        if dimensions_hint(m) {
+            return json!({ "error": m, "error_type": "dimensions_mismatch" });
+        }
         if let Some(rest) = m.strip_prefix("NO_CODE_SOURCES") {
             return json!({ "error": rest.trim_start_matches(':').trim_start(), "error_type": "no_code_sources" });
         }
         if let Some(rest) = m.strip_prefix("NO_KNOWLEDGE_SOURCES") {
             return json!({ "error": rest.trim_start_matches(':').trim_start(), "error_type": "no_knowledge_sources" });
         }
-        if m.contains("Unknown embedding provider") {
+        if m.contains("Unknown embedding provider") || m.contains("SCRYBE_CODE_EMBEDDING_MODEL is not set") {
             return json!({ "error": m, "error_type": "unknown_provider" });
         }
         if ["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "No such file", "Permission denied"].iter().any(|s| m.contains(s)) {
             return json!({ "error": m, "error_type": "file_system" });
         }
-        if low.contains("corrupt") || low.contains("malformed") || low.contains("unexpected token") {
+        if low.contains("corrupt") || low.contains("malformed") || low.contains("unexpected token") || low.find("invalid").is_some_and(|i| low[i..].contains("manifest")) {
             return json!({ "error": m, "error_type": "data_corruption" });
         }
         json!({ "error": m, "error_type": "internal" })
@@ -202,6 +205,9 @@ pub struct LookupInput<'a> {
 }
 
 pub async fn lookup_symbol(store: &Store, input: LookupInput<'_>) -> ToolResult<Vec<LookupHit>> {
+    if input.project_id.is_empty() {
+        return Err(anyhow::anyhow!("project_id is required").into());
+    }
     let trimmed = input.symbol_name.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("symbol_name must be non-empty after trimming").into());
@@ -341,7 +347,7 @@ pub fn format_code(hits: &[CodeHit]) -> String {
         .map(|r| {
             let sym = if r.symbol_name.is_empty() { String::new() } else { format!(" · {}", r.symbol_name) };
             let br = if r.branches.is_empty() { String::new() } else { format!("\n  Branches: {}", r.branches.join(", ")) };
-            format!("\n[{:.3}] {}:{}-{} ({}){sym}{br}\n{}", r.score, r.item_path, r.start_line, r.end_line, r.language, js_slice(&r.content, 300))
+            format!("\n[{}] {}:{}-{} ({}){sym}{br}\n{}", fixed3(r.score), r.item_path, r.start_line, r.end_line, r.language, js_slice(&r.content, 300))
         })
         .collect()
 }
@@ -375,7 +381,7 @@ pub fn format_knowledge(hits: &[ParsedKnowledge]) -> String {
             }
             let meta = if meta.is_empty() { String::new() } else { format!("\n  {}", meta.join("  ")) };
             let head = if r.item_url.is_empty() { &r.item_path } else { &r.item_url };
-            format!("\n[{:.3}] {head} ({}){author}{meta}\n{}", r.score, r.item_type, js_slice(&r.content, 300))
+            format!("\n[{}] {head} ({}){author}{meta}\n{}", fixed3(r.score), r.item_type, js_slice(&r.content, 300))
         })
         .collect()
 }
@@ -439,6 +445,20 @@ pub fn format_sources(projects: &[registry::Project]) -> String {
 }
 
 /// `x.toFixed(1)`: JavaScript rounds an exact tie up where Rust rounds it to even.
+/// `/SCRYBE_CODE_EMBEDDING_DIMENSIONS=\d+/`.
+fn dimensions_hint(m: &str) -> bool {
+    m.match_indices("SCRYBE_CODE_EMBEDDING_DIMENSIONS=").any(|(i, k)| m[i + k.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `toFixed(3)`: an exact tie rounds away from zero, where `{:.3}` rounds it to even.
+pub fn fixed3(x: f64) -> String {
+    let exact = format!("{:.80}", x.abs());
+    let tail = &exact[exact.find('.').map_or(exact.len(), |p| p + 4)..];
+    let tie = tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0');
+    let v = if tie { f64::from_bits(x.abs().to_bits() + 1) } else { x.abs() };
+    format!("{}{:.3}", if x.is_sign_negative() && x != 0.0 { "-" } else { "" }, v)
+}
+
 pub fn fixed1(x: f64) -> String {
     let tie = (x * 4.0).fract() == 0.0 && (x * 2.0).fract() != 0.0;
     format!("{:.1}", if tie { ((x * 10.0).floor() + 1.0) / 10.0 } else { x })
@@ -484,6 +504,22 @@ pub fn format_jobs(jobs: &[Value], now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_decimals_round_like_javascript() {
+        for (x, want) in [(0.0625, "0.063"), (0.3125, "0.313"), (0.0615, "0.061"), (1.0005, "1.000"), (0.0005, "0.001"), (0.0, "0.000"), (-0.3125, "-0.313"), (0.5, "0.500")] {
+            assert_eq!(fixed3(x), want, "{x}");
+        }
+    }
+
+    #[test]
+    fn a_dimensions_hint_is_classified_like_today() {
+        let e = |m: &str| ToolError { message: m.into(), error_type: None, details: None, caller_facing: false }.to_json()["error_type"].clone();
+        assert_eq!(e("set SCRYBE_CODE_EMBEDDING_DIMENSIONS=768 to match"), "dimensions_mismatch");
+        assert_eq!(e("SCRYBE_CODE_EMBEDDING_DIMENSIONS= unset"), "internal");
+        assert_eq!(e("SCRYBE_CODE_EMBEDDING_MODEL is not set"), "unknown_provider");
+        assert_eq!(e("Invalid table manifest"), "data_corruption");
+    }
 
     #[test]
     fn one_decimal_rounds_an_exact_tie_up_like_javascript() {

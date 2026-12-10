@@ -240,6 +240,7 @@ fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue:
     println!("{}DATA_DIR: {dir}", padded(&format!("Scrybe v{}", config::VERSION), 40));
     println!();
     if !args.projects {
+        let always_on = crate::autostart::status().map(|i| i.method);
         if daemon["running"] == true {
             let jobs = daemon["activeJobs"].as_i64().unwrap_or(0);
             let clients = daemon["clientCount"].as_i64().unwrap_or(0);
@@ -247,7 +248,13 @@ fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue:
             let grace = daemon["gracePeriodRemainingMs"].as_f64().map_or(String::new(), |g| format!(" · grace in ~{}m", (g / 60000.0).ceil()));
             let draining = if daemon["draining"] == true { " · DRAINING (finishing in-flight work, then exiting)" } else { "" };
             println!("Daemon         ● running · PID {} · uptime {} · {client_text}{grace} · {jobs} jobs active{draining}", daemon["pid"], uptime(daemon["uptimeMs"].as_i64().unwrap_or(0)));
-            println!("Mode           {}", daemon["mode"].as_str().unwrap_or("on-demand"));
+            match always_on {
+                Some(method) => println!("Mode           always-on ({method})"),
+                None => println!("Mode           {}", daemon["mode"].as_str().unwrap_or("on-demand")),
+            }
+        } else if let Some(method) = always_on {
+            println!("Daemon         ○ not running · autostart registered ({method})");
+            println!("Mode           always-on ({method})");
         } else {
             println!("Daemon         ○ not running");
         }

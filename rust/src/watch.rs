@@ -233,6 +233,7 @@ fn add_file_watches(w: &mut RecommendedWatcher, root: &Path, rules: &IgnoreRules
 fn watch_files(ctx: Arc<Ctx>, project: String, source: String, root: PathBuf) {
     let base = env_ms("SCRYBE_DAEMON_FS_DEBOUNCE_MS", 1500);
     let mut retries = 0;
+    let mut last_err: String;
     loop {
         let (tx, rx) = channel();
         let rules = IgnoreRules::load(&root, Some(&project), Some(&source));
@@ -247,10 +248,12 @@ fn watch_files(ctx: Arc<Ctx>, project: String, source: String, root: PathBuf) {
                 }
                 eprintln!("[scrybe watcher] {project}: {reason}");
                 watcher_event(&ctx, "warn", &project, json!({ "error": reason, "retries": retries }));
+                last_err = reason;
             }
             Err(e) => {
                 eprintln!("[scrybe watcher] {project}: {e}");
                 watcher_event(&ctx, "warn", &project, json!({ "error": e.to_string(), "retries": retries }));
+                last_err = e.to_string();
             }
         }
         ctx.set_health(&ctx.health.files, &project, false);
@@ -258,7 +261,7 @@ fn watch_files(ctx: Arc<Ctx>, project: String, source: String, root: PathBuf) {
             return;
         }
         if retries >= MAX_RETRIES {
-            ctx.queue.emit(json!({ "ts": now_iso(), "level": "error", "event": "watcher.unhealthy", "projectId": project, "error": { "message": format!("Watcher gave up after {MAX_RETRIES} retries") } }));
+            ctx.queue.emit(json!({ "ts": now_iso(), "level": "error", "event": "watcher.unhealthy", "projectId": project, "error": { "message": format!("Watcher gave up after {MAX_RETRIES} retries: {last_err}") } }));
             return;
         }
         std::thread::sleep(retry_delay(retries));
@@ -358,6 +361,7 @@ fn watch_git(ctx: Arc<Ctx>, project: String, root: PathBuf) {
     let mut last_branch = branches::resolve_branch_for_path(&root);
     ctx.set_branch(&project, &last_branch);
     let mut retries = 0;
+    let mut last_err: String;
     loop {
         let (tx, rx) = channel();
         match new_watcher(tx).and_then(|mut w| add_git_watches(&mut w, &git_dir).map(|_| w)) {
@@ -408,10 +412,12 @@ fn watch_git(ctx: Arc<Ctx>, project: String, root: PathBuf) {
                 };
                 eprintln!("[scrybe git-watcher] {project}: {reason}");
                 watcher_event(&ctx, "warn", &project, json!({ "error": reason, "retries": retries }));
+                last_err = reason;
             }
             Err(e) => {
                 eprintln!("[scrybe git-watcher] {project}: {e}");
                 watcher_event(&ctx, "warn", &project, json!({ "error": e.to_string(), "retries": retries }));
+                last_err = e.to_string();
             }
         }
         ctx.set_health(&ctx.health.git, &project, false);
@@ -419,7 +425,7 @@ fn watch_git(ctx: Arc<Ctx>, project: String, root: PathBuf) {
             return;
         }
         if retries >= MAX_RETRIES {
-            ctx.queue.emit(json!({ "ts": now_iso(), "level": "error", "event": "watcher.unhealthy", "projectId": project, "error": { "message": format!("Git watcher gave up after {MAX_RETRIES} retries") } }));
+            ctx.queue.emit(json!({ "ts": now_iso(), "level": "error", "event": "watcher.unhealthy", "projectId": project, "error": { "message": format!("Git watcher gave up after {MAX_RETRIES} retries: {last_err}") } }));
             return;
         }
         std::thread::sleep(retry_delay(retries));
@@ -512,7 +518,7 @@ fn fetch_loop(ctx: Arc<Ctx>, project: String, source: String, root: PathBuf) {
             }
             Err(e) => {
                 retries += 1;
-                watcher_event(&ctx, "warn", &project, json!({ "error": e, "phase": "fetch-poller", "retries": retries }));
+                watcher_event(&ctx, "warn", &project, json!({ "error": format!("Error: {e}"), "phase": "fetch-poller", "retries": retries }));
                 std::thread::sleep(FETCH_RETRY_BASE.saturating_mul(2u32.saturating_pow(retries - 1)).min(FETCH_RETRY_MAX));
             }
         }

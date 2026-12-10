@@ -275,7 +275,7 @@ impl TicketPoller {
                 Err(msg) => match classify(&msg) {
                     Failure::UnsetVar => {
                         if !warned_unset {
-                            self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": msg, "hint": UNSET_VAR_HINT }));
+                            self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": format!("Error: {msg}"), "hint": UNSET_VAR_HINT }));
                             warned_unset = true;
                         }
                         p.schedule(self.idle_for);
@@ -283,11 +283,11 @@ impl TicketPoller {
                     kind => {
                         if kind == Failure::Auth && !warned_auth {
                             let hint = format!("Update the token with: scrybe update-source --project-id {} --source-id {} --gitlab-token <new-token>", p.project, p.source);
-                            self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": msg, "hint": hint }));
+                            self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": format!("Error: {msg}"), "hint": hint }));
                             warned_auth = true;
                         }
                         retries += 1;
-                        self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": msg, "retries": retries }));
+                        self.emit("warn", &p.project, json!({ "phase": "ticket-poller", "sourceId": p.source, "error": format!("Error: {msg}"), "retries": retries }));
                         p.schedule(failure_delay(retries));
                     }
                 },

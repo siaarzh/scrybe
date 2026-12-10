@@ -1420,8 +1420,6 @@ pub async fn serve(store: Store) -> Result<()> {
     });
     let started_iso = jobs::now_iso();
     let pid = json!({ "pid": std::process::id(), "port": port, "startedAt": started_iso, "version": VERSION, "dataDir": data_dir().to_string_lossy(), "execPath": exec });
-    std::fs::write(pidfile_path(), pid.to_string())?;
-    daemon_log::line(&format!("[scrybe daemon] started pid={} port={port} dataDir={}", std::process::id(), data_dir().display()));
 
     let now = Instant::now();
     let (idle, health, state) = (Arc::new(Idle::from_env()), Arc::new(WatchHealth::default()), StateWord::new(Mutex::new("cold")));
@@ -1443,6 +1441,9 @@ pub async fn serve(store: Store) -> Result<()> {
     let checker = queue.clone();
     tokio::spawn(async move { checker.check_tables().await });
     tokio::spawn(crate::upgrade::scan(queue.clone()));
+    // Clients find the server by this file, so it goes down once the watchers and pollers run.
+    std::fs::write(pidfile_path(), pid.to_string())?;
+    daemon_log::line(&format!("[scrybe daemon] started pid={} port={port} dataDir={}", std::process::id(), data_dir().display()));
 
     let ticking = d.clone();
     tokio::spawn(async move {

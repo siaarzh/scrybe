@@ -132,7 +132,8 @@ struct QueryVectors<'a> {
 impl QueryVectors<'_> {
     async fn get(&self, source: &Source) -> Result<Vec<f32>> {
         let emb = registry::resolve_embedding(source)?;
-        let key = format!("{}\0{}\0{}", emb.base_url, emb.model, emb.query_prefix);
+        // Everything that can change the vector, as `queryEmbeddingConfigKey`.
+        let key = format!("{:?}", (emb.local, &emb.base_url, &emb.model, emb.dimensions, &emb.key_env, &emb.credentials, emb.encoding_float, emb.max_input_tokens, &emb.query_prefix, &emb.passage_prefix));
         let mut cache = self.cache.lock().await;
         if let Some(v) = cache.get(&key) {
             return Ok(v.clone());

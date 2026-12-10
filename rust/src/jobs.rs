@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-const RING_SIZE: usize = 200;
+const RING_SIZE: usize = 100;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -733,7 +733,7 @@ impl Queue {
             let ts = now_iso();
             if registry::get_project(&item.project).is_none() && data_dir().join("projects.json").exists() {
                 self.rows.finish(&item.job_id, "failed", now_ms(), Some("project no longer exists"));
-                self.emit(json!({ "ts": ts, "level": "warn", "event": "job.failed", "projectId": item.project, "detail": { "jobId": item.job_id, "type": "reindex", "skippedOrphan": true, "reason": "project no longer exists" } }));
+                self.emit(json!({ "ts": ts, "level": "warn", "event": "job.failed", "projectId": item.project, "detail": { "jobId": item.job_id, "type": if item.gc_purge.is_some() { "gc" } else { "reindex" }, "skippedOrphan": true, "reason": "project no longer exists" } }));
                 self.fire(JobEvent::Failed, &item);
                 self.lock().active.remove(&item.job_id);
                 continue;
