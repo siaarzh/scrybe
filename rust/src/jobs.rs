@@ -160,7 +160,12 @@ impl Rows {
     }
 
     pub fn last_indexed_sha(&self, project: &str, source: &str, branch: &str) -> Option<String> {
-        self.lock().query_row("SELECT last_indexed_sha FROM branch_state WHERE project_id=? AND source_id=? AND branch=?", [project, source, branch], |r| r.get(0)).ok()
+        self.lock().query_row("SELECT last_indexed_sha FROM branch_state WHERE project_id=? AND source_id=? AND branch=?", [project, source, branch], |r| r.get::<_, String>(0)).ok().filter(|s| !s.is_empty())
+    }
+
+    /// A full run of the branch started and hasn't finished well since.
+    pub fn full_unfinished(&self, project: &str, source: &str, branch: &str) -> bool {
+        self.lock().query_row("SELECT 1 FROM branch_state WHERE project_id=? AND source_id=? AND branch=? AND full_started_at IS NOT NULL", [project, source, branch], |_| Ok(())).is_ok()
     }
 
     pub fn set_last_indexed_sha(&self, project: &str, source: &str, branch: &str, sha: &str) {

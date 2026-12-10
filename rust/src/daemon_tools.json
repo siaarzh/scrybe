@@ -291,10 +291,22 @@
  },
  {
   "name": "status",
-  "description": "Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, and API key presence. This is a lightweight read-only call — it does not validate credentials or run checks. For a full health check with remediation advice, use the `doctor` tool instead.",
+  "description": "Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, API key presence, and index coverage by source and branch. The optional tree shows folder counts and missing code files. This read-only call does not validate credentials or run checks. For a full health check with remediation advice, use the `doctor` tool instead.",
   "inputSchema": {
    "type": "object",
-   "properties": {},
+   "properties": {
+    "tree": {
+     "type": "object",
+     "description": "Optional per-folder coverage for a code source",
+     "properties": {
+      "project_id": { "type": "string" },
+      "source_id": { "type": "string" },
+      "branch": { "type": "string" },
+      "depth": { "type": "integer", "default": 2 }
+     },
+     "required": ["project_id", "source_id"]
+    }
+   },
    "required": []
   },
   "annotations": {
@@ -640,7 +652,7 @@
  },
  {
   "name": "list_branches",
-  "description": "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'.",
+  "description": "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'. `full_build_incomplete` lists branches whose last full build has not finished; their results may be partial until a later run completes.",
   "inputSchema": {
    "type": "object",
    "properties": {

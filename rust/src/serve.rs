@@ -6,6 +6,7 @@ use crate::autogc::{self, AutoGc};
 use crate::pinned;
 use crate::vecindex;
 use crate::config::{data_dir, pidfile_path, VERSION};
+use crate::coverage;
 use crate::daemon_log;
 use crate::ephemeral;
 use crate::jsstr::{js_trim, parse_int, parse_json};
@@ -591,7 +592,7 @@ impl Daemon {
             }
             "list_jobs" => self.queue.list_jobs(a["status"].as_str()).map(|jobs| { let count = jobs.len(); json!({ "jobs": jobs, "count": count }) }),
             "queue_status" => self.queue.rows.queue_status(given(a, "project_id")).map(|(running, queued)| json!({ "running": running, "queued": queued, "awaiting_migration": [] })),
-            "status" => Ok(self.status_tool()),
+            "status" => self.status_tool(a),
             "gc" => self.gc_tool(a),
             "list_pinned_branches" | "pin_branches" | "unpin_branches" => self.pin_tool(name, a),
             "add_project" => manage::add_project(a),
@@ -701,12 +702,25 @@ impl Daemon {
         onboarding::init_tool(a, || self.refuse_if_draining(), submit).await
     }
 
-    fn status_tool(&self) -> Value {
+    fn status_tool(&self, a: &Value) -> Result<Value> {
         let mut out = json!({ "version": VERSION, "daemon_running": true, "daemon_pid": std::process::id(), "daemon_port": self.port, "daemon_version": VERSION });
         for (k, v) in registry::embedding_status().as_object().into_iter().flatten() {
             out[k] = v.clone();
         }
-        out
+        // A missing id reads as today's "undefined".
+        let tree = a.get("tree").filter(|t| t.is_object()).map(|t| {
+            let id = |k: &str| t[k].as_str().unwrap_or("undefined").to_string();
+            let depth = match &t["depth"] {
+                Value::Null => None,
+                given => Some(given.as_f64().unwrap_or(f64::NAN)),
+            };
+            coverage::tree(&id("project_id"), &id("source_id"), t["branch"].as_str(), depth).map_or_else(|e| json!({ "error": format!("{e:#}") }), |t| t.to_json())
+        });
+        out["coverage"] = coverage::all_json(None)?;
+        if let Some(tree) = tree {
+            out["coverage_tree"] = tree;
+        }
+        Ok(out)
     }
 
     /// Runs any tool, its arguments already checked.
@@ -765,7 +779,8 @@ impl Daemon {
         answer
     }
 
-    async fn rpc(&self, req: &Value, client: &str) -> String {
+    /// `enveloped`: the caller said it can read a note beside a search's results.
+    async fn rpc(&self, req: &Value, client: &str, enveloped: bool) -> String {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let name = req.get("method").and_then(Value::as_str).unwrap_or("");
         if req.get("id").is_none() || name.is_empty() {
@@ -773,7 +788,7 @@ impl Daemon {
         }
         let args = req.get("params").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
         match self.dispatch(name, &args, client).await {
-            Ok(answer) => format!(r#"{{"id":{id},"result":{}}}"#, answer.raw()),
+            Ok(answer) => format!(r#"{{"id":{id},"result":{}}}"#, if enveloped { answer.enveloped() } else { answer.raw() }),
             Err(f) => json!({ "id": id, "error": { "code": f.code, "message": f.message } }).to_string(),
         }
     }
@@ -1130,7 +1145,7 @@ async fn handle(mut socket: TcpStream, d: Arc<Daemon>) -> Result<()> {
                 Ok(v) => v,
                 Err(_) => return json_res(&mut s, "200 OK", &json!({ "id": null, "error": { "code": -32600, "message": "invalid request: body is not valid JSON" } })).await,
             };
-            let answer = d.rpc(&parsed, client_id(&head)).await;
+            let answer = d.rpc(&parsed, client_id(&head), header(&head, "x-scrybe-envelope") == Some("1")).await;
             respond(&mut s, "200 OK", "application/json", &answer).await
         }
         (_, "/mcp") if mcp_http::enabled() => {

@@ -113,7 +113,7 @@ fn pretty(v: &Value) -> String {
 /// `toCallToolResult`.
 fn tool_result(outcome: Result<Answer, Failed>) -> Value {
     match outcome {
-        Ok(answer) => json!({ "content": [{ "type": "text", "text": answer.pretty() }] }),
+        Ok(answer) => answer.content(),
         Err(f) => json!({ "content": [{ "type": "text", "text": pretty(&json!({ "error": f.message })) }], "isError": true }),
     }
 }

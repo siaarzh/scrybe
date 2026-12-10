@@ -459,7 +459,8 @@ fn poll_project(ctx: &Ctx, project: &str, source: &str, root: &Path, warned: &mu
         };
         let last = ctx.queue.rows.last_indexed_sha(project, source, branch);
         match last {
-            None if indexed.contains(branch) => {
+            // A full run that never finished leaves the same shape; that one is run again, not stamped.
+            None if indexed.contains(branch) && !ctx.queue.rows.full_unfinished(project, source, branch) => {
                 // Chunks but no recorded commit: an old index. Take today's as the baseline.
                 ctx.queue.rows.set_last_indexed_sha(project, source, branch, &after);
                 continue;

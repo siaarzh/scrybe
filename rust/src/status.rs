@@ -1,5 +1,6 @@
 //! `status`. Mirrors the command of that name in `src/cli.ts`. It reads the data dir itself and, when a server answers, asks it for its state.
 use crate::cli::{finish, show};
+use crate::coverage;
 use crate::jobs::Queue;
 use crate::ops::{client, fmt_size, pidfile};
 use crate::store::{db_path, needs_migration, Health, Store};
@@ -27,6 +28,15 @@ pub struct StatusArgs {
     /// Live dashboard (not available in this build)
     #[arg(long)]
     watch: bool,
+    /// Show indexed and total files by folder
+    #[arg(long, value_name = "project:source")]
+    tree: Option<String>,
+    /// Branch for --tree (default: current HEAD)
+    #[arg(long, value_name = "name")]
+    branch: Option<String>,
+    /// Folder depth for --tree (default: 2, max: 4)
+    #[arg(long, value_name = "number")]
+    depth: Option<String>,
 }
 
 struct Src {
@@ -66,6 +76,7 @@ fn project_info(id: &str) -> Result<Value> {
             s["branches_indexed"] = json!(branches);
         }
     }
+    project["coverage"] = coverage::all_json(Some(id))?;
     Ok(project)
 }
 
@@ -202,7 +213,26 @@ fn padded(s: &str, width: usize) -> String {
     format!("{s:<width$}")
 }
 
-fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue: &Arc<Queue>) {
+/// `status --tree project:source`.
+fn show_tree(args: &StatusArgs, which: &str) -> Result<()> {
+    let Some((project, source)) = which.split_once(':').filter(|(p, s)| !p.is_empty() && !s.is_empty()) else { anyhow::bail!("--tree requires project_id:source_id") };
+    let depth = args.depth.as_deref().map(|d| d.trim().parse::<f64>().unwrap_or(f64::NAN));
+    let tree = coverage::tree(project, source, args.branch.as_deref(), depth)?;
+    if args.json {
+        return show(&json!({ "coverage": coverage::all_json(Some(project))?, "coverage_tree": tree.to_json() }));
+    }
+    println!("Coverage tree {project}/{source} ({})", args.branch.as_deref().unwrap_or("HEAD"));
+    for f in &tree.folders {
+        println!("  {}: {}/{}", f.path, f.indexed, f.total);
+    }
+    println!("Missing ({}{}):", tree.missing.len(), if tree.truncated { "+" } else { "" });
+    for path in &tree.missing {
+        println!("  {path}");
+    }
+    Ok(())
+}
+
+fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue: &Arc<Queue>, covered: &[coverage::Entry]) {
     let dir = config::data_dir().to_string_lossy().into_owned();
     println!("{}DATA_DIR: {dir}", padded(&format!("Scrybe v{}", config::VERSION), 40));
     println!();
@@ -253,6 +283,12 @@ fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue:
     if summaries.len() > shown {
         println!("  ({} more — use --all)", summaries.len() - shown);
     }
+    println!("Coverage");
+    for e in covered {
+        let progress = e.percent.map_or(String::new(), |p| format!(" {p}%"));
+        let reason = e.pause_reason.as_deref().map_or(String::new(), |r| format!(" ({r})"));
+        println!("  {}/{} {}: {}{progress}{reason}{}", e.project, e.source, e.branch, e.state.as_str(), if e.queued { " [queued]" } else { "" });
+    }
     let with = |flag: &str| -> Vec<(&Summary, &Src)> { summaries.iter().flat_map(|p| p.sources.iter().filter(|s| s.flags.iter().any(|f| *f == flag)).map(move |s| (p, s))).collect() };
     let migrate = with("needs_migration");
     if !migrate.is_empty() {
@@ -282,6 +318,14 @@ fn render(args: &StatusArgs, daemon: &Value, summaries: &[Summary], store_queue:
 }
 
 async fn status_inner(store: Store, args: StatusArgs) -> Result<()> {
+    if let Some(which) = args.tree.as_deref().filter(|t| !t.is_empty()) {
+        // This command has no error handler of its own today, so a bad tree prints as an uncaught error.
+        if let Err(e) = show_tree(&args, which) {
+            eprintln!("scrybe error: Error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(id) = args.project_id.as_deref().filter(|p| !p.is_empty()) {
         show(&project_info(id)?)?;
         println!("Data dir: {}", config::data_dir().to_string_lossy());
@@ -290,6 +334,7 @@ async fn status_inner(store: Store, args: StatusArgs) -> Result<()> {
     if args.watch {
         no_dashboard();
     }
+    let covered = coverage::all(None)?;
     let daemon = daemon_info().await;
     let projects = registry::list_projects();
     let store = Arc::new(store);
@@ -308,10 +353,10 @@ async fn status_inner(store: Store, args: StatusArgs) -> Result<()> {
                 json!({ "id": p.id, "sources": sources })
             })
             .collect();
-        return show(&json!({ "schemaVersion": 1, "scrybeVersion": config::VERSION, "dataDir": { "path": dir.to_string_lossy(), "sizeBytes": size }, "daemon": daemon, "projects": listed }));
+        return show(&json!({ "schemaVersion": 1, "scrybeVersion": config::VERSION, "dataDir": { "path": dir.to_string_lossy(), "sizeBytes": size }, "daemon": daemon, "projects": listed, "coverage": covered.iter().map(coverage::Entry::to_json).collect::<Vec<_>>() }));
     }
     let queue = Queue::new(store)?;
-    render(&args, &daemon, &summaries, &queue);
+    render(&args, &daemon, &summaries, &queue, &covered);
     Ok(())
 }
 

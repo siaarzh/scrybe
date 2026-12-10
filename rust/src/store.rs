@@ -608,6 +608,36 @@ impl Store {
         .await
     }
 
+    /// `deleteProjectExcept`: the project's rows but those in `keep`. Returns how many went.
+    pub async fn delete_project_rows_except(&self, name: &str, project: &str, keep: &std::collections::HashSet<String>) -> Result<usize> {
+        const BATCH: usize = 1000;
+        if keep.is_empty() {
+            let before = self.count_rows(name).await?;
+            self.delete_project_rows(name, project).await?;
+            return Ok(before);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let doomed: Vec<String> = self.list_chunk_ids(name, project).await?.into_iter().filter(|id| !keep.contains(id) && seen.insert(id.clone())).collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let filters: Vec<String> = doomed
+            .chunks(BATCH)
+            .map(|ids| format!("project_id = '{}' AND chunk_id IN ({})", escape_sql(project), ids.iter().map(|id| format!("'{}'", escape_sql(id))).collect::<Vec<_>>().join(", ")))
+            .collect();
+        self.write_with_retry(name, |t| {
+            let filters = &filters;
+            async move {
+                for rows in filters {
+                    t.delete(rows.as_str()).await?;
+                }
+                self.maybe_compact(name, &t).await
+            }
+        })
+        .await?;
+        Ok(doomed.len())
+    }
+
     /// `createFtsIndex`: skipped when a live keyword index is already there.
     pub async fn create_fts_index(&self, name: &str) -> Result<()> {
         let Some(table) = self.open(name).await? else { return Ok(()) };

@@ -448,6 +448,8 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
 
     let hash_path = hashes_path(project_id, source_id, &branch);
     let mut writer = Writer::open(project_id, source_id, &branch)?;
+    // After the repair, which forgets the whole source, and before anything of this run is deleted.
+    let state_before = if mode == Mode::Full { writer.start_full()? } else { None };
     let old_hashes = if mode == Mode::Full { HashMap::new() } else { load_hashes(&hash_path) };
     if mode == Mode::Full {
         let _ = std::fs::remove_file(cursor_path(project_id, source_id));
@@ -490,6 +492,9 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         if attempt >= MAX_RESCANS {
             bail!("HEAD kept moving to other branches while '{branch}' was being scanned; nothing was written, the next run indexes it");
         }
+        if mode == Mode::Full {
+            writer.undo_start_full(state_before)?;
+        }
         drop(writer);
         return Box::pin(index_source_attempt(store, project_id, source_id, mode, options, attempt + 1)).await;
     }
@@ -526,12 +531,16 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         hashes.clear();
         save_hashes(&hash_path, &hashes)?;
         writer.wipe_branch()?;
-        store.delete_project_rows(&table, project_id).await?;
+        writer.mark_wiped()?;
+        // Rows another branch still tags stay.
+        let keep = writer.chunk_ids_on_other_branches()?;
+        let deleted = store.delete_project_rows_except(&table, project_id, &keep).await?;
+        stale_phase.set_work(json!({ "chunks_kept_for_other_branches": keep.len(), "chunks_deleted": deleted }));
         to_index.extend(current.keys().cloned());
     } else {
         known = branches::all_chunk_ids_for_source(&writer, project_id, source_id)?;
         if !to_index.is_empty() && !known.is_empty() {
-            // A full run of one branch deletes the rows of them all and leaves the others' tags.
+            // A full run by an older version deletes every branch's rows and leaves the others' tags.
             let present: HashSet<String> = store.list_chunk_ids(&table, project_id).await?.into_iter().collect();
             known.retain(|id| present.contains(id));
         }
@@ -709,6 +718,10 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         if let Err(e) = run.writer.set_last_indexed_sha(&sha) {
             run.records.sha_not_saved(&e);
         }
+    }
+    // Any run that gets here has every file hashed and embedded, so it also finishes a full run that died.
+    if let Err(e) = run.writer.clear_full() {
+        run.records.sha_not_saved(&e);
     }
     Ok(result)
 }

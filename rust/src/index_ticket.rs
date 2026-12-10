@@ -231,6 +231,9 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
 
     let hash_path = hashes_path(project_id, source_id, branch);
     let mut writer = Writer::open(project_id, source_id, branch)?;
+    if mode == Mode::Full {
+        writer.start_full()?;
+    }
     let old_hashes = if mode == Mode::Full { Ordered::default() } else { load_hashes(&hash_path) };
     if mode == Mode::Full {
         let _ = std::fs::remove_file(cursor_path(project_id, source_id));
@@ -291,6 +294,7 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
         hashes = Ordered::default();
         save_hashes(&hash_path, &hashes)?;
         writer.wipe_branch()?;
+        writer.mark_wiped()?;
         store.delete_project_rows(&table, project_id).await?;
         for (k, _) in &scanned.0 {
             if !to_index.contains(k) {
@@ -419,6 +423,9 @@ pub async fn index_ticket_source(store: &Store, project_id: &str, source: &Sourc
         "files_removed": to_remove.len(),
     });
     run.records.finished(&result);
+    if let Err(e) = writer.clear_full() {
+        run.records.sha_not_saved(&e);
+    }
     Ok(result)
 }
 

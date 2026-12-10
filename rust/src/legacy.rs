@@ -168,7 +168,7 @@ async fn old_inner(store: Store, command: OldCommand) -> anyhow::Result<()> {
             warn_deprecated("search-knowledge", "search knowledge");
             let types: Option<Vec<String>> = item_types.filter(|t| !t.is_empty()).map(|t| t.split(',').map(|s| s.trim().to_string()).collect());
             let hits = tools::search_knowledge(&store, &project_id, &query, top_k_of(&top_k), source_id.as_deref(), types.as_deref()).await.map_err(|e| anyhow::anyhow!(e.message))?;
-            say(&tools::format_knowledge(&hits));
+            tools::print_found(&hits, tools::format_knowledge);
             Ok(())
         }
     }
@@ -236,7 +236,7 @@ pub async fn bare_search(store: &Store, query: Vec<String>, project_id: Option<S
     warn_deprecated("search <query>", "search code <query>");
     let top_k = top_k_of(top_k);
     match tools::search_code(store, &project, &text, top_k, branch.as_deref().filter(|b| !b.is_empty())).await {
-        Ok(hits) => say(&tools::format_code(&hits)),
+        Ok(hits) => tools::print_found(&hits, tools::format_code),
         Err(e) => {
             eprintln!("[scrybe] {}", e.message);
             std::process::exit(1);

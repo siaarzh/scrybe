@@ -1024,7 +1024,7 @@ describe("the branch commands", () => {
   const pinned = async () => json(await w.cli("branch", "list", "-P", "demo", "--pinned"))[0].branches;
 
   test("indexed branches are listed as JSON by branch list, its alias and the shorthand", async () => {
-    const expected = [{ source_id: "primary", branches: [w.main] }];
+    const expected = [{ source_id: "primary", branches: [w.main], full_build_incomplete: [] }];
     for (const args of [["branch", "list", "-P", "demo"], ["branch", "ls", "-P", "demo"], ["branches", "-P", "demo"], ["branch", "list", "-P", "demo", "-S", "primary"], ["branches", "-P", "demo", "-S", "primary"]]) {
       const r = await w.cli(...args);
       assert.deepEqual(json(r), expected, args.join(" "));
@@ -1678,7 +1678,7 @@ describe("the status command", () => {
     const r = await w.cli("status", "--json");
     assert.equal(r.status, 0, r.stderr);
     const s = JSON.parse(r.stdout);
-    assert.deepEqual(Object.keys(s), ["schemaVersion", "scrybeVersion", "dataDir", "daemon", "projects"]);
+    assert.deepEqual(Object.keys(s), ["schemaVersion", "scrybeVersion", "dataDir", "daemon", "projects", "coverage"]);
     assert.equal(s.schemaVersion, 1);
     assert.equal(typeof s.scrybeVersion, "string");
     assert.deepEqual(Object.keys(s.dataDir), ["path", "sizeBytes"]);
@@ -1704,7 +1704,7 @@ describe("the status command", () => {
       const tail = `\nData dir: ${w.data}\n`;
       assert.ok(r.stdout.endsWith(tail), r.stdout.slice(-200));
       const project = JSON.parse(r.stdout.slice(0, -tail.length + 1));
-      assert.deepEqual(Object.keys(project), ["id", "description", "sources"]);
+      assert.deepEqual(Object.keys(project), ["id", "description", "sources", "coverage"]);
       assert.equal(project.description, "A demo");
       const [src] = project.sources;
       const keys = Object.keys(src);
@@ -1729,20 +1729,20 @@ describe("the status command", () => {
     assert.equal(l[4], "Projects       1 registered");
     assert.equal(l[5], `  ${"PROJECT".padEnd(20)}${"SOURCE".padEnd(18)}${"CHUNKS".padStart(8)}  ${"SIZE".padEnd(10)}${"HEALTH".padEnd(12)}${"LAST INDEXED".padEnd(14)}LAST GC`);
     assert.match(l[6], /^ {2}demo {16}primary {11} *[\d,]+ {2}.{10}Healthy {5}just now {6}—$/);
-    assert.equal(l.length, 7);
+    assert.deepEqual(l.slice(7), ["Coverage", `  demo/primary ${w.main}: complete`]);
   });
 
   test("--projects leaves out the daemon and auto-gc lines", async () => {
     const l = lines(await w.cli("status", "--projects"));
     assert.equal(l[2], "Projects       1 registered");
-    assert.equal(l.length, 5);
+    assert.deepEqual(l.slice(5), ["Coverage", `  demo/primary ${w.main}: complete`]);
   });
 
   test("only five projects show without --all", async () => {
     for (let i = 1; i <= 6; i++) await w.cli("project", "add", "--id", `empty${i}`);
     let l = lines(await w.cli("status", "--projects"));
     assert.equal(l[2], "Projects       7 registered");
-    assert.equal(l.at(-1), "  (2 more — use --all)");
+    assert.equal(l[l.indexOf("Coverage") - 1], "  (2 more — use --all)");
     l = lines(await w.cli("status", "--projects", "-a"));
     assert.ok(!l.some((x) => x.includes("more — use --all")));
     for (let i = 1; i <= 6; i++) await w.cli("project", "remove", `empty${i}`);
@@ -3302,7 +3302,7 @@ describe("projects, sources, branches and private ignore rules", () => {
     const both = (await c.call("list_branches", { project_id: "demo" })).value;
     assert.deepEqual(both.map((e) => e.source_id), ["primary", "extra"]);
     assert.deepEqual(both[1].branches, [w.main]);
-    assert.deepEqual((await c.call("list_branches", { project_id: "demo", source_id: "extra" })).value, [{ source_id: "extra", branches: [w.main] }]);
+    assert.deepEqual((await c.call("list_branches", { project_id: "demo", source_id: "extra" })).value, [{ source_id: "extra", branches: [w.main], full_build_incomplete: [] }]);
     assert.deepEqual((await c.call("list_branches", { project_id: "demo", source_id: "nope" })).value, []);
     refusedAs(await c.call("list_branches", { project_id: "nope" }), INTERNAL);
     await c.call("remove_source", { project_id: "demo", source_id: "extra" });
@@ -3357,7 +3357,8 @@ describe("projects, sources, branches and private ignore rules", () => {
   });
 
   test("a rule set through the tool keeps a file out of the next full index run, and clearing it brings the file back", async () => {
-    const found = async () => (await c.call("lookup_symbol", { project_id: "demo", symbol_name: "calibrate_gadget" })).value.length;
+    // The other branch keeps its copy, so the question names this one.
+    const found = async () => (await c.call("lookup_symbol", { project_id: "demo", symbol_name: "calibrate_gadget", branch: w.main })).value.length;
     // An incremental run leaves rows of an already indexed file in place, so the check uses a full one.
     const reindex = async () => {
       const r = await c.call("reindex_source", { project_id: "demo", source_id: "primary", mode: "full" });
@@ -4284,7 +4285,7 @@ describe("empty and odd values", () => {
       const { job_id } = await call(name, { project_id: "demo", ...more, branch: "", content_ref: "" });
       assert.equal((await finished(job_id)).status, "done");
     }
-    assert.deepEqual(await call("list_branches", { project_id: "demo" }), [{ source_id: "primary", branches: [w.main] }]);
+    assert.deepEqual(await call("list_branches", { project_id: "demo" }), [{ source_id: "primary", branches: [w.main], full_build_incomplete: [] }]);
     const r = await w.cli("branch", "list", "-P", "demo", "--pinned", "-S", "");
     assert.deepEqual(JSON.parse(r.stdout), [{ source_id: "primary", branches: [] }]);
     const found = await w.cli("search", "code", "-P", "demo", "--branch", "", "frobnicateWidget");
@@ -6672,5 +6673,164 @@ describe("the migrate command", () => {
     assert.equal(again.status, 1);
     assert.match(again.stdout, /\(scheme validation_failed\)/);
     assert.equal(again.stderr, "    Failed: Pre-migration validation previously failed for this table. Run `scrybe doctor --repair` or `scrybe reindex --full` to recover.\n\n1 source(s) failed. Run 'scrybe doctor --repair' for recovery options.\n");
+  });
+});
+
+describe("index coverage", () => {
+  let w, gl, head, side;
+  const NOTE = (what) => `Index note: ${what}; results may be missing or out of date.`;
+  const db = (f) => {
+    const d = new DatabaseSync(join(w.data, "branch-tags.db"));
+    try { return f(d); } finally { d.close(); }
+  };
+  const coverage = async (...args) => {
+    const r = await w.cli("status", "--json", ...args);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).coverage;
+  };
+  const still = (entries) => entries.map(({ last_indexed_at, age_ms, ...e }) => e);
+  const search = (kind = "code", ...args) => w.cli("search", kind, "-P", "demo", "widget", ...args);
+  // The old flat form, because today's `search code` ignores its --branch.
+  const searchSide = () => w.cli("search", "--project-id", "demo", "--branch", "side", "--top-k", "20", "widget");
+  const addJob = (id, status, extra = {}) => db((d) => {
+    const row = { job_id: id, project_id: "demo", source_id: "primary", branch: null, mode: "incremental", status, phase: null, queued_at: Date.now(), type: "reindex", origin: "contract", ...extra };
+    const keys = Object.keys(row);
+    d.prepare(`INSERT INTO jobs (${keys.join(",")}) VALUES (${keys.map(() => "?").join(",")})`).run(...Object.values(row));
+  });
+  const code = (branch, state, extra = {}) => ({ project_id: "demo", source_id: "primary", branch, kind: "code", state, ...extra });
+  const tickets = (state, extra = {}) => ({ project_id: "demo", source_id: "issues", branch: "*", kind: "ticket", state, ...extra });
+
+  before(async () => {
+    gl = await fakeGitlab();
+    seedGitlab(gl);
+    w = await makeWorld({ extraSources: [ticketSource(gl)], serverEnv: { CONTRACT_GITLAB_TOKEN: GITLAB_TOKEN } });
+    head = w.git("rev-parse", "HEAD");
+    side = w.git("rev-parse", "side");
+  });
+  after(async () => { await w.stop(); gl.close(); });
+
+  test("says what isn't indexed, in status and beside a search", async () => {
+    assert.deepEqual(await coverage(), [code(w.main, "not_indexed", { indexed_sha: null, head_sha: head, last_indexed_at: null }), tickets("not_indexed")]);
+    const r = await w.cli("status", "--projects");
+    assert.ok(r.stdout.includes(`Coverage\n  demo/primary ${w.main}: not_indexed\n  demo/issues *: not_indexed\n`), r.stdout);
+    // Today's build refuses the search instead, calling a source with no table yet an old one.
+    if (BUILD === "ts") return;
+    const s = await search();
+    assert.deepEqual([s.status, s.stderr.trim()], [0, NOTE(`demo/primary@${w.main} is not indexed, so these results are empty for it`)]);
+  });
+
+  test("is silent about a complete index", async () => {
+    await w.index("--full");
+    const r = await w.cli("index", "-P", "demo", "-S", "primary", "--branch", "side");
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const issues = await indexIssues(w, "--full");
+    assert.equal(issues.status, 0, issues.stderr + issues.stdout);
+    const all = await coverage();
+    const want = [code(w.main, "complete", { indexed_sha: head, head_sha: head }), code("side", "complete", { indexed_sha: side, head_sha: side })].sort((a, b) => (a.branch < b.branch ? -1 : 1));
+    // Tickets go by the last finished job, and a run from the command line records none.
+    assert.deepEqual(still(all), [...want, tickets("not_indexed")]);
+    assert.ok(all[0].age_ms >= 0 && all[0].last_indexed_at > 0);
+    const s = await search();
+    assert.deepEqual([s.status, s.stderr], [0, ""]);
+    const one = await w.cli("status", "-P", "demo");
+    assert.deepEqual(still(JSON.parse(one.stdout.slice(0, one.stdout.lastIndexOf("Data dir:"))).coverage), still(all));
+    const k = await search("knowledge");
+    assert.equal(k.stderr.trim(), NOTE("demo/issues is not indexed, so these results are empty for it"));
+  });
+
+  test("shows folders, and the files an index lacks", async () => {
+    const r = await w.cli("status", "--tree", "demo:primary", "--branch", "side");
+    assert.deepEqual([r.status, r.stdout], [0, "Coverage tree demo/primary (side)\n  src: 3/3\nMissing (0):\n"]);
+    mkdirSync(join(w.repo, "src/deep/er"), { recursive: true });
+    writeFileSync(join(w.repo, "src/deep/er/new.ts"), "export const fresh = 1;\n");
+    const j = await w.cli("status", "--tree", "demo:primary", "--depth", "3", "--json");
+    assert.equal(j.status, 0, j.stderr);
+    const tree = JSON.parse(j.stdout).coverage_tree;
+    assert.deepEqual(tree, { folders: [{ path: "src", indexed: 2, total: 3 }, { path: "src/deep", indexed: 0, total: 1 }, { path: "src/deep/er", indexed: 0, total: 1 }], missing: ["src/deep/er/new.ts"] });
+    rmSync(join(w.repo, "src/deep"), { recursive: true });
+    const errors = [
+      [["demo"], "--tree requires project_id:source_id"],
+      [["demo:nope"], "Source 'demo/nope' not found"],
+      [["demo:issues"], "The coverage tree view is for code sources only"],
+      [["demo:primary", "--depth", "5"], "Tree depth must be an integer from 1 to 4"],
+      [["demo:primary", "--branch", "gone"], "Branch 'gone' cannot be resolved"],
+    ];
+    for (const [args, message] of errors) {
+      const e = await w.cli("status", "--tree", ...args);
+      assert.equal(e.status, 1, message);
+      assert.ok(e.stderr.includes(message), e.stderr);
+    }
+  });
+
+  test("tells a branch that has moved on from one being built", async () => {
+    w.git("commit", "-q", "--allow-empty", "-m", "second");
+    const moved = w.git("rev-parse", "HEAD");
+    const main = async () => still(await coverage()).find((e) => e.branch === w.main);
+    const stale = code(w.main, "stale", { indexed_sha: head, head_sha: moved });
+    assert.deepEqual(await main(), stale);
+    assert.equal((await search()).stderr.trim(), NOTE(`demo/primary@${w.main} is behind its branch (indexed 1 min ago)`));
+    assert.doesNotMatch((await searchSide()).stderr, /Index note/);
+    addJob("wait", "queued");
+    assert.deepEqual(await main(), { ...stale, queued: true });
+    addJob("run", "running", { files_total: 8, files_done: 1 });
+    assert.deepEqual(await main(), { ...stale, state: "building", job_id: "run", percent: 13 });
+    assert.equal((await search()).stderr.trim(), NOTE(`demo/primary@${w.main} is building (13%)`));
+    db((d) => d.exec("UPDATE jobs SET status='paused', pause_reason='memory' WHERE job_id='run'"));
+    assert.deepEqual(await main(), { ...stale, state: "paused", job_id: "run", percent: 13, pause_reason: "memory" });
+    assert.equal((await search()).stderr.trim(), NOTE(`demo/primary@${w.main} is paused (low memory) at 13%`));
+    const r = await w.cli("status", "--projects");
+    assert.ok(r.stdout.includes(`  demo/primary ${w.main}: paused 13% (memory)\n`), r.stdout);
+    db((d) => d.exec("DELETE FROM jobs"));
+    w.git("reset", "-q", "--soft", head);
+  });
+
+  test("a full run that never finished is remembered until a run finishes", async () => {
+    db((d) => d.prepare("UPDATE branch_state SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=? WHERE branch=?").run(Date.now(), w.main));
+    const main = still(await coverage()).find((e) => e.branch === w.main);
+    assert.deepEqual(main, code(w.main, "interrupted", { indexed_sha: null, head_sha: head }));
+    assert.equal((await search()).stderr.trim(), NOTE(`demo/primary@${w.main} was interrupted mid-rebuild`));
+    await w.index("--incremental");
+    assert.equal((await search()).stderr, "");
+    assert.deepEqual(db((d) => ({ ...d.prepare("SELECT last_indexed_sha, full_started_at, full_wiped_at FROM branch_state WHERE branch=?").get(w.main) })), { last_indexed_sha: head, full_started_at: null, full_wiped_at: null });
+  });
+
+  test("a full run of one branch keeps the rows another one needs", async () => {
+    await w.index("--full");
+    const r = await searchSide();
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /side_only\.ts/);
+    assert.match(r.stdout, /widget\.ts/);
+  });
+
+  test("a full run that fails leaves its mark", async () => {
+    const r = await w.cliWith({ CONTRACT_GITLAB_TOKEN: "wrong" }, "index", "-P", "demo", "-S", "issues", "--full");
+    assert.notEqual(r.status, 0);
+    assert.deepEqual((await coverage()).at(-1), tickets("interrupted"));
+    const ok = await indexIssues(w, "--full");
+    assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+    assert.equal(db((d) => d.prepare("SELECT COUNT(*) AS n FROM branch_state WHERE source_id='issues'").get().n), 0);
+  });
+
+  test("a server sends the note only to callers that can read it", async () => {
+    db((d) => d.prepare("UPDATE branch_state SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=? WHERE branch=?").run(Date.now(), w.main));
+    const { c, base } = await startedServer(w);
+    const port = new URL(base).port;
+    const rpc = async (method, params, headers) => (await rawRequest(port, "POST", "/mcp/rpc", [JSON.stringify({ id: 1, method, params })], headers)).body.result;
+    const note = NOTE(`demo/primary@${w.main} was interrupted mid-rebuild`);
+    const args = { project_id: "demo", query: "widget" };
+    const bare = await rpc("search_code", args);
+    assert.ok(Array.isArray(bare) && bare.length > 0);
+    assert.deepEqual(await rpc("search_code", args, { "X-Scrybe-Envelope": "1" }), { scrybe_envelope: 1, results: bare, note });
+    assert.deepEqual(await rpc("search_code", { ...args, branch: "side" }, { "X-Scrybe-Envelope": "0" }).then(Array.isArray), true);
+    assert.deepEqual(Object.keys(await rpc("search_code", { ...args, branch: "side" }, { "X-Scrybe-Envelope": "1" })), ["scrybe_envelope", "results"]);
+    const viaClient = (await c.rpc("tools/call", { name: "search_code", arguments: args })).result.content;
+    assert.deepEqual([JSON.parse(viaClient[0].text), viaClient[1]], [bare, { type: "text", text: note }]);
+    const listed = await rpc("list_branches", { project_id: "demo" });
+    assert.deepEqual(listed.map((s) => s.full_build_incomplete), [[w.main], []]);
+    const status = await rpc("status", { tree: { project_id: "demo", source_id: "primary", depth: 1 } });
+    assert.deepEqual(status.coverage_tree, { folders: [{ path: "src", indexed: 2, total: 2 }], missing: [] });
+    assert.equal(status.coverage.find((e) => e.branch === w.main).state, "interrupted");
+    assert.deepEqual((await rpc("status", { tree: { project_id: "demo", source_id: "issues" } })).coverage_tree, { error: "The coverage tree view is for code sources only" });
+    assert.ok(!("coverage_tree" in (await rpc("status", {}))));
   });
 });

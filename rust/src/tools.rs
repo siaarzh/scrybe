@@ -2,6 +2,7 @@
 //! and `classifyError` in `src/mcp-server.ts`.
 use crate::branches;
 use crate::collate::locale_compare;
+use crate::coverage;
 use crate::index::expected_dimensions;
 use crate::registry;
 use crate::jsstr::{slice_end, to_uint32};
@@ -94,10 +95,17 @@ async fn check_health(store: &Store, project_id: &str, only: Option<&str>) -> To
     Ok(())
 }
 
-pub async fn search_code(store: &Store, project_id: &str, query: &str, top_k: f64, branch: Option<&str>) -> ToolResult<Vec<CodeHit>> {
+/// What a search found, and what its caller should know about the index it read.
+pub struct Found<T> {
+    pub results: Vec<T>,
+    pub note: Option<String>,
+}
+
+pub async fn search_code(store: &Store, project_id: &str, query: &str, top_k: f64, branch: Option<&str>) -> ToolResult<Found<CodeHit>> {
     let branch = branch.filter(|b| !b.is_empty());
     check_health(store, project_id, None).await?;
-    Ok(search::search_code(store, query, project_id, top_k, branch).await?)
+    let results = search::search_code(store, query, project_id, top_k, branch).await?;
+    Ok(Found { results, note: coverage::note(project_id, "code", None, branch).await })
 }
 
 #[derive(Serialize)]
@@ -152,11 +160,11 @@ fn parse_knowledge(h: KnowledgeHit) -> ParsedKnowledge {
     }
 }
 
-pub async fn search_knowledge(store: &Store, project_id: &str, query: &str, top_k: f64, source_id: Option<&str>, item_types: Option<&[String]>) -> ToolResult<Vec<ParsedKnowledge>> {
+pub async fn search_knowledge(store: &Store, project_id: &str, query: &str, top_k: f64, source_id: Option<&str>, item_types: Option<&[String]>) -> ToolResult<Found<ParsedKnowledge>> {
     let source_id = source_id.filter(|s| !s.is_empty());
     check_health(store, project_id, source_id).await?;
     let hits = search::search_knowledge(store, query, project_id, top_k, source_id, item_types).await?;
-    Ok(hits.into_iter().map(parse_knowledge).collect())
+    Ok(Found { results: hits.into_iter().map(parse_knowledge).collect(), note: coverage::note(project_id, "ticket", source_id, None).await })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -319,6 +327,14 @@ pub fn list_projects() -> Vec<ProjectRow> {
 }
 
 // ─── CLI text, byte-compatible with each tool's formatCli ─────────────────────
+
+/// The results on standard output, then the note on the index on standard error.
+pub fn print_found<T>(found: &Found<T>, format: impl Fn(&[T]) -> String) {
+    crate::cli::say(&format(&found.results));
+    if let Some(note) = &found.note {
+        eprintln!("{note}");
+    }
+}
 
 pub fn format_code(hits: &[CodeHit]) -> String {
     hits.iter()

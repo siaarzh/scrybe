@@ -4,7 +4,7 @@ use crate::chunk::Chunk;
 use crate::config::data_dir;
 use crate::registry::Source;
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -125,7 +125,14 @@ const SCHEMA: &str = "
       error_message TEXT,
       origin        TEXT NOT NULL,
       type          TEXT NOT NULL DEFAULT 'reindex',
-      result        TEXT
+      result        TEXT,
+      content_ref   TEXT,
+      pause_reason  TEXT,
+      paused_at     INTEGER,
+      files_total   INTEGER,
+      files_done    INTEGER,
+      chunks_embedded INTEGER,
+      requeue_attempt INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs(project_id, status);
     CREATE INDEX IF NOT EXISTS idx_jobs_queued_at ON jobs(queued_at);
@@ -136,6 +143,8 @@ const SCHEMA: &str = "
       branch            TEXT NOT NULL,
       last_indexed_sha  TEXT NOT NULL,
       last_indexed_at   INTEGER,
+      full_started_at   INTEGER,
+      full_wiped_at     INTEGER,
       PRIMARY KEY (project_id, source_id, branch)
     );
     CREATE INDEX IF NOT EXISTS idx_branch_state_lookup ON branch_state(project_id, source_id);
@@ -150,6 +159,36 @@ fn schema_is_complete(conn: &Connection) -> bool {
     found.is_ok_and(|n| n == objects.len() as i64) && conn.query_row("SELECT 1 FROM schema_meta WHERE key='version'", [], |_| Ok(())).is_ok()
 }
 
+const JOB_COLUMNS: &[(&str, &str)] = &[
+    ("content_ref", "TEXT"),
+    ("pause_reason", "TEXT"),
+    ("paused_at", "INTEGER"),
+    ("files_total", "INTEGER"),
+    ("files_done", "INTEGER"),
+    ("chunks_embedded", "INTEGER"),
+    ("requeue_attempt", "INTEGER"),
+];
+const BRANCH_STATE_COLUMNS: &[(&str, &str)] = &[("full_started_at", "INTEGER"), ("full_wiped_at", "INTEGER")];
+
+/// Adds the columns an older database lacks. Reads first, so one that is up to date never takes the write lock.
+fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let have = || -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |r| r.get(1))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let before = have()?;
+    for (name, kind) in columns.iter().filter(|(n, _)| !before.iter().any(|b| b == n)) {
+        if let Err(e) = conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}")) {
+            // Another process may have added it since the check.
+            if !have()?.iter().any(|b| b == name) {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `branch-tags.db` open for writing, its schema created if it isn't there yet.
 pub fn open_rw(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
@@ -158,14 +197,19 @@ pub fn open_rw(path: &Path) -> Result<Connection> {
     if !schema_is_complete(&conn) {
         conn.execute_batch(SCHEMA)?;
     }
+    ensure_columns(&conn, "jobs", JOB_COLUMNS)?;
+    ensure_columns(&conn, "branch_state", BRANCH_STATE_COLUMNS)?;
     Ok(conn)
 }
 
 /// `normalizePath`: how a tag spells a path.
-fn tag_path(path: &str) -> String {
+pub(crate) fn tag_path(path: &str) -> String {
     let forward = path.replace('\\', "/");
     if cfg!(windows) { forward.to_lowercase() } else { forward }
 }
+
+/// A `branch_state` row: indexed commit and when, full run started, full run wiped.
+pub struct SavedState(String, Option<i64>, Option<i64>, Option<i64>);
 
 /// Read-write side, used only by the indexer. Same schema and statements as `src/branch-state.ts`.
 pub struct Writer {
@@ -184,8 +228,59 @@ impl Writer {
     pub fn wipe_branch(&mut self) -> Result<()> {
         let params = [&self.project, &self.source, &self.branch];
         self.conn.execute("DELETE FROM branch_tags WHERE project_id=? AND source_id=? AND branch=?", params)?;
-        self.conn.execute("DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=?", params)?;
+        // The row stays: it carries the full-run marker, which must outlive the wipe.
+        self.conn.execute("UPDATE branch_state SET last_indexed_sha='', last_indexed_at=NULL WHERE project_id=? AND source_id=? AND branch=?", params)?;
         Ok(())
+    }
+
+    /// Marks a full run of this branch as started and blanks its indexed commit, so nothing takes the branch as up
+    /// to date until a run finishes. Returns the row as it was.
+    pub fn start_full(&mut self) -> Result<Option<SavedState>> {
+        let params = [&self.project, &self.source, &self.branch];
+        let was = self
+            .conn
+            .query_row("SELECT last_indexed_sha, last_indexed_at, full_started_at, full_wiped_at FROM branch_state WHERE project_id=? AND source_id=? AND branch=?", params, |r| Ok(SavedState(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        self.conn.execute(
+            "INSERT INTO branch_state (project_id, source_id, branch, last_indexed_sha, last_indexed_at, full_started_at, full_wiped_at) VALUES (?, ?, ?, '', NULL, ?, NULL)
+             ON CONFLICT(project_id, source_id, branch) DO UPDATE SET last_indexed_sha='', last_indexed_at=NULL, full_started_at=excluded.full_started_at, full_wiped_at=NULL",
+            rusqlite::params![self.project, self.source, self.branch, crate::jobs::now_ms()],
+        )?;
+        Ok(was)
+    }
+
+    /// Takes `start_full` back, for a run that wrote nothing and turns to another branch.
+    pub fn undo_start_full(&mut self, was: Option<SavedState>) -> Result<()> {
+        self.conn.execute("DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=?", [&self.project, &self.source, &self.branch])?;
+        if let Some(SavedState(sha, at, started, wiped)) = was {
+            self.conn.execute(
+                "INSERT INTO branch_state (project_id, source_id, branch, last_indexed_sha, last_indexed_at, full_started_at, full_wiped_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![self.project, self.source, self.branch, sha, at, started, wiped],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records that the full run has cleared this branch's tags and hashes: an incremental run now resumes it.
+    pub fn mark_wiped(&mut self) -> Result<()> {
+        self.conn.execute("UPDATE branch_state SET full_wiped_at=? WHERE project_id=? AND source_id=? AND branch=? AND full_started_at IS NOT NULL", rusqlite::params![crate::jobs::now_ms(), self.project, self.source, self.branch])?;
+        Ok(())
+    }
+
+    /// Clears the marker after any run of this branch that finished well.
+    pub fn clear_full(&mut self) -> Result<()> {
+        let params = [&self.project, &self.source, &self.branch];
+        // A row that only carried the marker goes with it.
+        self.conn.execute("DELETE FROM branch_state WHERE project_id=? AND source_id=? AND branch=? AND last_indexed_sha=''", params)?;
+        self.conn.execute("UPDATE branch_state SET full_started_at=NULL, full_wiped_at=NULL WHERE project_id=? AND source_id=? AND branch=?", params)?;
+        Ok(())
+    }
+
+    /// Chunk ids any other branch of the source tags.
+    pub fn chunk_ids_on_other_branches(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT chunk_id FROM branch_tags WHERE project_id=? AND source_id=? AND branch<>?")?;
+        let rows = stmt.query_map([&self.project, &self.source, &self.branch], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn remove_file(&mut self, path: &str) -> Result<()> {
@@ -258,6 +353,39 @@ mod tests {
         assert!(!schema_is_complete(&first));
         assert!(schema_is_complete(&open_rw(&path).unwrap()), "a missing table is made again");
         drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_from_an_older_version_gets_the_new_columns() {
+        let dir = std::env::temp_dir().join(format!("scrybe-columns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("branch-tags.db");
+        let old = SCHEMA.replace("result        TEXT,", "result        TEXT").replace("      full_started_at   INTEGER,\n      full_wiped_at     INTEGER,\n", "");
+        let old: String = old.lines().filter(|l| !JOB_COLUMNS.iter().any(|(n, _)| l.trim_start().starts_with(n))).collect::<Vec<_>>().join("\n");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&old).unwrap();
+        conn.execute("INSERT INTO branch_state VALUES ('p','s','main','abc',5)", []).unwrap();
+        drop(conn);
+        let conn = open_rw(&path).unwrap();
+        let mut w = Writer { conn, project: "p".into(), source: "s".into(), branch: "main".into() };
+        let row = |w: &Writer| w.conn.query_row("SELECT last_indexed_sha, last_indexed_at, full_started_at IS NOT NULL, full_wiped_at IS NOT NULL FROM branch_state", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?))).ok();
+        let was = w.start_full().unwrap();
+        assert_eq!(row(&w), Some((String::new(), None, true, false)));
+        w.undo_start_full(was).unwrap();
+        assert_eq!(row(&w), Some(("abc".into(), Some(5), false, false)));
+        w.start_full().unwrap();
+        w.wipe_branch().unwrap();
+        w.mark_wiped().unwrap();
+        assert_eq!(row(&w), Some((String::new(), None, true, true)), "the marker outlives the wipe");
+        w.set_last_indexed_sha("def").unwrap();
+        w.clear_full().unwrap();
+        assert!(row(&w).is_some_and(|r| r.0 == "def" && !r.2 && !r.3));
+        w.start_full().unwrap();
+        w.clear_full().unwrap();
+        assert_eq!(row(&w), None, "a row that only carried the marker goes with it");
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -175,9 +175,9 @@ pub fn list_branches(queue: &Arc<Queue>, a: &Value) -> Result<Value> {
         .filter(|s| only.is_none_or(|id| id == s.source_id))
         .map(|s| {
             let branches = if s.kind() == "code" { queue.rows.list_branches(&project_id, &s.source_id) } else { vec!["*".to_string()] };
-            json!({ "source_id": s.source_id, "branches": branches })
+            Ok(json!({ "source_id": s.source_id, "branches": branches, "full_build_incomplete": crate::coverage::full_build_incomplete(&project_id, &s.source_id)? }))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(Value::Array(entries))
 }
 

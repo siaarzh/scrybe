@@ -141,13 +141,16 @@
    "options": [
     ["-P, --project-id <id>", false, "Limit GC to a specific project (default: all projects)"],
     ["--dry-run", false, "Report orphans without deleting"]]},
-  {"name": "status", "about": "Show scrybe health (daemon + all projects) or single project info with --project-id", "aliases": ["ps"], "action": true, "after": "Examples:\n  scrybe status\n  scrybe status --json\n  scrybe status -P myrepo",
+  {"name": "status", "about": "Show scrybe health (daemon + all projects) or single project info with --project-id", "aliases": ["ps"], "action": true, "after": "Examples:\n  scrybe status\n  scrybe status --json\n  scrybe status -P myrepo\n  scrybe status --tree myrepo:code --depth 3",
    "options": [
     ["-P, --project-id <id>", false, "Show single-project info (JSON, same as before)"],
     ["--json", false, "Machine-readable output (schemaVersion: 1)"],
     ["--projects", false, "Hide daemon section, show only project registry"],
     ["-a, --all", false, "Show all projects (no truncation)"],
-    ["--watch", false, "Live dashboard (requires daemon)"]]},
+    ["--watch", false, "Live dashboard (requires daemon)"],
+    ["--tree <project:source>", false, "Show indexed and total files by folder"],
+    ["--branch <name>", false, "Branch for --tree (default: current HEAD)"],
+    ["--depth <number>", false, "Folder depth for --tree (default: 2, max: 4)"]]},
   {"name": "uninstall", "about": "Remove all scrybe data, MCP entries, and git hook blocks. Does not remove the CLI binary (use `npm uninstall -g scrybe-cli`).", "action": true, "after": "Examples:\n  scrybe uninstall --dry-run\n  scrybe uninstall --yes",
    "options": [
     ["--dry-run", false, "Show the plan and exit without making any changes"],

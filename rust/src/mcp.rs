@@ -69,9 +69,12 @@ pub fn tool_list() -> Value {
     ])
 }
 
+fn pretty_text<T: Serialize>(v: &T) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+}
+
 fn text_result<T: Serialize>(v: &T) -> Value {
-    let text = serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-    json!({ "content": [{ "type": "text", "text": text }] })
+    json!({ "content": [{ "type": "text", "text": pretty_text(v) }] })
 }
 
 /// Suggests a known key for an unknown one: a shared prefix first, then a small edit distance.
@@ -164,10 +167,11 @@ fn caller_facing(tool: &str, message: &str) -> bool {
     matches!(tool, "search_code" | "search_knowledge") && ((message.starts_with("Project '") && message.ends_with("not found")) || message.starts_with("NO_CODE_SOURCES") || message.starts_with("NO_KNOWLEDGE_SOURCES"))
 }
 
-/// A tool's result: a value, or JSON text already indented the way clients show it.
+/// A tool's result: a value, or JSON text already indented the way clients show it. A search's may carry a note on the index.
 pub enum Answer {
     Json(Value),
     Pretty(String),
+    Search { results: String, note: Option<String> },
 }
 
 impl Answer {
@@ -175,14 +179,32 @@ impl Answer {
     pub fn raw(&self) -> String {
         match self {
             Answer::Json(v) => v.to_string(),
-            Answer::Pretty(text) => text.clone(),
+            Answer::Pretty(text) | Answer::Search { results: text, .. } => text.clone(),
         }
+    }
+
+    /// `toRpcPayload`: a search's results and note together, for a caller that said it can read them.
+    pub fn enveloped(&self) -> String {
+        match self {
+            Answer::Search { results, note: Some(note) } => format!(r#"{{"scrybe_envelope":1,"results":{results},"note":{}}}"#, json!(note)),
+            Answer::Search { results, note: None } => format!(r#"{{"scrybe_envelope":1,"results":{results}}}"#),
+            other => other.raw(),
+        }
+    }
+
+    /// `toMcpContent`: one block of text, and a second one for a note.
+    pub fn content(&self) -> Value {
+        let mut blocks = vec![json!({ "type": "text", "text": self.pretty() })];
+        if let Answer::Search { note: Some(note), .. } = self {
+            blocks.push(json!({ "type": "text", "text": note }));
+        }
+        json!({ "content": blocks })
     }
 
     pub fn pretty(&self) -> String {
         match self {
             Answer::Json(v) => serde_json::to_string_pretty(v).unwrap_or_default(),
-            Answer::Pretty(text) => text.clone(),
+            Answer::Pretty(text) | Answer::Search { results: text, .. } => text.clone(),
         }
     }
 }
@@ -203,7 +225,7 @@ pub struct Reason {
 /// Runs one of the read tools, its arguments already checked.
 pub async fn call(store: &Store, name: &str, args: &Value) -> Result<Answer, Reason> {
     match run_tool(store, name, args).await {
-        Ok(Ok(text)) => Ok(Answer::Pretty(text)),
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(e)) => Err(Reason { caller_facing: e.caller_facing || caller_facing(name, &e.message), message: e.message }),
         Err((_, message)) => Err(Reason { message, caller_facing: true }),
     }
@@ -222,28 +244,30 @@ async fn call_tool(store: &Store, params: &Value) -> Result<Value, (i64, String)
     let empty = json!({});
     let a = params.get("arguments").unwrap_or(&empty);
     Ok(match run_tool(store, name, a).await? {
-        Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+        Ok(answer) => answer.content(),
         Err(e) => text_result(&e.to_json()),
     })
 }
 
-/// The tool's result as pretty JSON text, or its error, or a problem with the call itself.
-async fn run_tool(store: &Store, name: &str, a: &Value) -> Result<Result<String, tools::ToolError>, (i64, String)> {
-    let pretty = |v: String| Ok::<String, tools::ToolError>(v);
-    let text_of = |v: &Value| v["content"][0]["text"].as_str().unwrap_or("null").to_string();
+fn found<T: Serialize>(f: tools::Found<T>) -> Answer {
+    Answer::Search { results: pretty_text(&f.results), note: f.note }
+}
+
+/// The tool's result, or its error, or a problem with the call itself.
+async fn run_tool(store: &Store, name: &str, a: &Value) -> Result<Result<Answer, tools::ToolError>, (i64, String)> {
     let top_k = a.get("top_k").and_then(Value::as_f64).unwrap_or(10.0);
-    let result: Result<Value, tools::ToolError> = match name {
-        "list_projects" => return Ok(pretty(text_of(&text_result(&tools::list_projects())))),
+    Ok(match name {
+        "list_projects" => Ok(Answer::Pretty(pretty_text(&tools::list_projects()))),
         "search_code" => {
             let project = str_arg(a, "project_id").ok_or_else(|| missing("project_id", name))?;
             let query = str_arg(a, "query").ok_or_else(|| missing("query", name))?;
-            tools::search_code(store, project, query, top_k, str_arg(a, "branch")).await.map(|r| text_result(&r))
+            tools::search_code(store, project, query, top_k, str_arg(a, "branch")).await.map(found)
         }
         "search_knowledge" => {
             let project = str_arg(a, "project_id").ok_or_else(|| missing("project_id", name))?;
             let query = str_arg(a, "query").ok_or_else(|| missing("query", name))?;
             let types: Option<Vec<String>> = a.get("item_types").and_then(Value::as_array).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-            tools::search_knowledge(store, project, query, top_k, str_arg(a, "source_id"), types.as_deref()).await.map(|r| text_result(&r))
+            tools::search_knowledge(store, project, query, top_k, str_arg(a, "source_id"), types.as_deref()).await.map(found)
         }
         "lookup_symbol" => {
             let project = str_arg(a, "project_id").ok_or_else(|| missing("project_id", name))?;
@@ -257,11 +281,10 @@ async fn run_tool(store: &Store, name: &str, a: &Value) -> Result<Result<String,
                 case_sensitive: a.get("case_sensitive").and_then(Value::as_bool).unwrap_or(true),
                 limit: a.get("limit").and_then(Value::as_f64).unwrap_or(50.0),
             };
-            tools::lookup_symbol(store, input).await.map(|r| text_result(&r))
+            tools::lookup_symbol(store, input).await.map(|r| Answer::Pretty(pretty_text(&r)))
         }
-        other => return Ok(pretty(text_of(&text_result(&json!({ "error": format!("Unknown tool: {other}") }))))),
-    };
-    Ok(result.map(|v| text_of(&v)))
+        other => Ok(Answer::Pretty(pretty_text(&json!({ "error": format!("Unknown tool: {other}") })))),
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +306,17 @@ mod tests {
         assert_eq!(check(json!({ "project_id": "a", "match": "x" })), "invalid params for t: 'match' must be one of [suffix, exact], got 'x'");
         assert_eq!(check(json!({ "project_id": "a", "item_types": [1] })), "invalid params for t: 'item_types' elements must be of type string, got number");
         assert!(validate_params("t", &schema(), &json!({ "project_id": "a", "top_k": null, "match": "exact" })).is_ok());
+    }
+
+    #[test]
+    fn a_note_travels_only_to_callers_that_can_read_it() {
+        let search = |note: Option<&str>| Answer::Search { results: "[\n  1\n]".into(), note: note.map(String::from) };
+        assert_eq!(search(Some("n")).raw(), "[\n  1\n]");
+        assert_eq!(serde_json::from_str::<Value>(&search(Some("a \"b\"")).enveloped()).unwrap(), json!({ "scrybe_envelope": 1, "results": [1], "note": "a \"b\"" }));
+        assert_eq!(serde_json::from_str::<Value>(&search(None).enveloped()).unwrap(), json!({ "scrybe_envelope": 1, "results": [1] }));
+        assert_eq!(Answer::Json(json!({ "x": 1 })).enveloped(), r#"{"x":1}"#);
+        assert_eq!(search(Some("n")).content(), json!({ "content": [{ "type": "text", "text": "[\n  1\n]" }, { "type": "text", "text": "n" }] }));
+        assert_eq!(search(None).content()["content"].as_array().unwrap().len(), 1);
     }
 
     #[test]

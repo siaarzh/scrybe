@@ -6,6 +6,7 @@ mod chunk;
 mod cli;
 mod collate;
 mod config;
+mod coverage;
 mod daemon_log;
 mod doctor;
 mod embed;
@@ -353,12 +354,12 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         Command::Daemon { action } => ops::daemon(store, action).await,
         Command::Search(SearchArgs { kind: Some(SearchKind::Code { query, project_id, branch, .. }), .. }) => {
             let hits = tools::search_code(&store, &project_id, &query, CLI_SEARCH_TOP_K, branch.as_deref()).await.unwrap_or_else(|e| search_fail(e));
-            cli::say(&tools::format_code(&hits));
+            tools::print_found(&hits, tools::format_code);
         }
         Command::Search(SearchArgs { kind: Some(SearchKind::Knowledge { query, project_id, source_id, item_types, .. }), .. }) => {
             let types: Option<Vec<String>> = item_types.filter(|t| !t.is_empty()).map(|t| t.split(',').map(|s| s.trim().to_string()).collect());
             let hits = tools::search_knowledge(&store, &project_id, &query, CLI_SEARCH_TOP_K, source_id.as_deref(), types.as_deref()).await.unwrap_or_else(|e| search_fail(e));
-            cli::say(&tools::format_knowledge(&hits));
+            tools::print_found(&hits, tools::format_knowledge);
         }
         Command::Search(SearchArgs { kind: None, query, project_id, top_k, branch }) => legacy::bare_search(&store, query, project_id, &top_k, branch).await,
         Command::Pin { action } => legacy::pin(action),
