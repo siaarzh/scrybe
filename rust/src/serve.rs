@@ -127,7 +127,12 @@ fn allowed_hosts() -> HashSet<String> {
     if let Ok(extra) = std::env::var("SCRYBE_DAEMON_ALLOWED_HOSTS") {
         for entry in extra.split(',').map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()) {
             if entry.contains([':', '[', ']', '/']) || !entry.is_ascii() {
-                eprintln!("[host-gate] SCRYBE_DAEMON_ALLOWED_HOSTS entry '{entry}' is not a plain hostname: ignored");
+                static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                if !warned.contains(&entry) {
+                    eprintln!("[host-gate] SCRYBE_DAEMON_ALLOWED_HOSTS entry '{entry}' is not a plain hostname (IPv6 literals and ports are not supported); ignoring it");
+                    warned.push(entry);
+                }
             } else {
                 hosts.insert(entry);
             }
@@ -200,9 +205,13 @@ fn request_line(head: &str) -> Option<RequestLine<'_>> {
 }
 
 /// Same rule as `checkHostAndOrigin`: only browsers send an Origin, and no scrybe client does.
-fn allowed(head: &str) -> bool {
-    let Some(host) = header(head, "host").and_then(host_name) else { return false };
-    allowed_hosts().contains(&host) && header(head, "origin").is_none()
+/// `checkHostAndOrigin`: why a request is refused, or None.
+fn refused_because(head: &str) -> Option<&'static str> {
+    let Some(host) = header(head, "host").and_then(host_name) else { return Some("missing-host") };
+    if !allowed_hosts().contains(&host) {
+        return Some("foreign-host");
+    }
+    header(head, "origin").is_some().then_some("origin-present")
 }
 
 fn work_accepting(method: &str, path: &str) -> bool {
@@ -1028,7 +1037,8 @@ async fn handle(mut socket: TcpStream, d: Arc<Daemon>) -> Result<()> {
         return boom(&mut s, "TypeError: Invalid URL").await;
     };
     let (path, query) = (url.path(), url.query().unwrap_or(""));
-    if !allowed(&head) {
+    if let Some(reason) = refused_because(&head) {
+        println!("[host-gate] rejected reason={reason} path={}", one_line(path));
         return refuse(&mut s, "403 Forbidden", &json!({ "error": "forbidden" })).await;
     }
 

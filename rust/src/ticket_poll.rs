@@ -166,7 +166,10 @@ impl TicketPoller {
     }
 
     fn emit(&self, level: &str, project: &str, detail: Value) {
-        self.queue.emit(json!({ "ts": now_iso(), "level": level, "event": "watcher.event", "projectId": project, "detail": detail }));
+        // Ring plus durable log with the pid, as today's `emit` there does.
+        let event = json!({ "ts": now_iso(), "level": level, "event": "watcher.event", "projectId": project, "detail": detail });
+        self.queue.push(event.clone());
+        crate::jobs::diag(event);
     }
 
     fn register(self: &Arc<Self>, project: &Project, source: &Source) {
