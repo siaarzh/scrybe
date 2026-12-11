@@ -1,5 +1,4 @@
 //! Per-source pinned branches. Mirrors `src/pinned-branches.ts`, plus the ignore-coverage check from `src/private-ignore.ts`.
-use crate::config::data_dir;
 use crate::git;
 use crate::registry::{self, Source};
 use serde_json::{json, Value};
@@ -124,7 +123,7 @@ pub fn clear(project: &str, source: &str) -> Result<Removed, PinError> {
 /// `isMissingOrEmpty`: only blank and comment lines.
 fn no_rules(content: &str) -> bool {
     content.split('\n').all(|l| {
-        let t = l.trim();
+        let t = crate::jsstr::js_trim(l);
         t.is_empty() || t.starts_with('#')
     })
 }
@@ -132,7 +131,7 @@ fn no_rules(content: &str) -> bool {
 /// `checkIgnoreCoverage`: the warning for a branch with neither a committed `.scrybeignore` nor private rules.
 pub fn ignore_warning(root: &str, branch: &str, project: &str, source: &str) -> Option<String> {
     let committed = git::output(Path::new(root), &["show", &format!("{branch}:.scrybeignore")], None).is_some_and(|s| !s.is_empty());
-    let private = std::fs::read_to_string(data_dir().join("ignores").join(project).join(format!("{source}.gitignore"))).ok();
+    let private = std::fs::read(crate::manage::ignore_path(project, source)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     if committed || private.is_some_and(|c| !no_rules(&c)) {
         return None;
     }
@@ -183,6 +182,8 @@ mod tests {
         assert!(no_rules(""));
         assert!(no_rules("# a\n  \r\n# b\n"));
         assert!(!no_rules("# a\nvendor/\n"));
+        // JavaScript's trim drops a byte-order mark, so this is a comment.
+        assert!(no_rules("\u{FEFF}# note\n"));
     }
 
     #[test]

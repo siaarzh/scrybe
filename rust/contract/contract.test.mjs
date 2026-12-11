@@ -3374,6 +3374,22 @@ describe("projects, sources, branches and private ignore rules", () => {
     assert.ok(!existsSync(path));
   });
 
+  test("an id that looks like an absolute path keeps its files inside the data dir", async (t) => {
+    if (process.platform === "win32") return t.skip("drive letters inside a path are their own case");
+    const outside = join(w.dir, "outside");
+    assert.equal((await c.call("add_project", { project_id: outside })).isError, false);
+    // Today's first index of such a project fails (its nested hash folder isn't made); only the rules file is checked.
+    const added = await c.call("add_source", { project_id: outside, source_id: "s", source_type: "code", root_path: w.repo });
+    assert.equal(added.isError, false, JSON.stringify(added));
+    await jobDone(c, added.value.job_id);
+    const set = await c.call("set_private_ignore", { project_id: outside, source_id: "s", content: "vendor/\n" });
+    const inside = join(w.data, "ignores", outside, "s.gitignore");
+    assert.equal(set.value.path, inside);
+    assert.equal(readFileSync(inside, "utf8"), "vendor/\n");
+    assert.ok(!existsSync(join(outside, "s.gitignore")), "written outside the data dir");
+    await c.call("remove_project", { project_id: outside });
+  });
+
   test("private ignore tools refuse an unknown project or source and write nothing", async () => {
     for (const [tool, args] of [
       ["set_private_ignore", { project_id: "nope", source_id: "primary", content: "x\n" }],

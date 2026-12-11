@@ -35,7 +35,7 @@ fn build_config(a: &Value) -> Value {
                 Value::Array(l) => l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
                 other => other.as_str().unwrap_or("").to_string(),
             };
-            let langs: Vec<&str> = if joined.is_empty() { vec![] } else { joined.split(',').map(str::trim).collect() };
+            let langs: Vec<&str> = if joined.is_empty() { vec![] } else { joined.split(',').map(crate::jsstr::js_trim).collect() };
             json!({ "type": "code", "root_path": text(a, "root_path").unwrap_or_default(), "languages": langs })
         }
         "ticket" => {

@@ -54,6 +54,15 @@ fn config_path() -> std::path::PathBuf {
     data_dir().join("config.json")
 }
 
+/// What `typeof v === "object"` accepts, as `Object.entries` sees it: an array is keyed by index.
+fn js_object(v: &Value) -> Option<serde_json::Map<String, Value>> {
+    match v {
+        Value::Object(m) => Some(m.clone()),
+        Value::Array(a) => Some(a.iter().enumerate().map(|(i, x)| (i.to_string(), x.clone())).collect()),
+        _ => None,
+    }
+}
+
 /// `validateScrybeConfig`: the first problem, in the same words.
 fn validate(cfg: &Value) -> Option<String> {
     if cfg.is_array() {
@@ -63,9 +72,9 @@ fn validate(cfg: &Value) -> Option<String> {
     if !c.get("schema_version").is_some_and(Value::is_number) {
         return Some("config.json: missing or non-numeric schema_version".into());
     }
-    let Some(presets) = c.get("embedding_presets").and_then(Value::as_object) else { return Some("config.json: missing embedding_presets".into()) };
-    for (name, preset) in presets {
-        let Some(p) = preset.as_object() else { return Some(format!("config.json: embedding_presets.{name} is not an object")) };
+    let Some(presets) = c.get("embedding_presets").and_then(js_object) else { return Some("config.json: missing embedding_presets".into()) };
+    for (name, preset) in &presets {
+        let Some(p) = js_object(preset) else { return Some(format!("config.json: embedding_presets.{name} is not an object")) };
         if !p.get("provider").is_some_and(Value::is_string) {
             return Some(format!("config.json: embedding_presets.{name}.provider missing"));
         }
@@ -73,7 +82,7 @@ fn validate(cfg: &Value) -> Option<String> {
             return Some(format!("config.json: embedding_presets.{name}.model missing"));
         }
         if let Some(pt) = p.get("prompt_template") {
-            let Some(pt) = pt.as_object() else { return Some(format!("config.json: embedding_presets.{name}.prompt_template must be an object")) };
+            let Some(pt) = js_object(pt) else { return Some(format!("config.json: embedding_presets.{name}.prompt_template must be an object")) };
             for field in ["query", "passage"] {
                 if !pt.get(field).is_some_and(Value::is_string) {
                     return Some(format!("config.json: embedding_presets.{name}.prompt_template.{field} must be a string"));
@@ -97,7 +106,7 @@ fn validate(cfg: &Value) -> Option<String> {
             }
         }
     }
-    let Some(a) = c.get("assignments").and_then(Value::as_object) else { return Some("config.json: missing assignments".into()) };
+    let Some(a) = c.get("assignments").and_then(js_object) else { return Some("config.json: missing assignments".into()) };
     for slot in ["code_preset", "text_preset"] {
         if !a.get(slot).is_some_and(Value::is_string) {
             return Some(format!("config.json: assignments.{slot} missing"));
@@ -527,6 +536,17 @@ mod tests {
     fn a_config_is_checked_in_the_same_words() {
         assert_eq!(validate(&cfg()), None);
         assert_eq!(validate(&json!([])).as_deref(), Some("config.json: missing or non-numeric schema_version"));
+        // Arrays pass `typeof === "object"`; answers from today's validator.
+        let a = json!({ "code_preset": "a", "text_preset": "b" });
+        for (presets, assignments, want) in [
+            (json!([]), a.clone(), None),
+            (json!([{ "provider": "local", "model": "m" }]), a.clone(), None),
+            (json!({ "x": [] }), a.clone(), Some("config.json: embedding_presets.x.provider missing")),
+            (json!({ "x": { "provider": "local", "model": "m", "prompt_template": [] } }), a.clone(), Some("config.json: embedding_presets.x.prompt_template.query must be a string")),
+            (json!({}), json!([]), Some("config.json: assignments.code_preset missing")),
+        ] {
+            assert_eq!(validate(&json!({ "schema_version": 1, "embedding_presets": presets, "assignments": assignments })).as_deref(), want);
+        }
         let mut c = cfg();
         c["embedding_presets"]["fake"]["encoding_format"] = json!("float");
         assert_eq!(validate(&c), None);

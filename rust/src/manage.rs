@@ -184,7 +184,7 @@ pub fn list_branches(queue: &Arc<Queue>, a: &Value) -> Result<Value> {
 // ─── Private ignore rules ────────────────────────────────────────────────────
 
 pub fn ignore_path(project: &str, source: &str) -> PathBuf {
-    data_dir().join("ignores").join(project).join(format!("{source}.gitignore"))
+    crate::jsstr::node_join(&data_dir(), &["ignores", project, &format!("{source}.gitignore")])
 }
 
 fn text_of(path: &Path) -> String {

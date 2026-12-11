@@ -127,7 +127,7 @@ fn slug(branch: &str) -> String {
 }
 
 pub fn hashes_path(project: &str, source: &str, branch: &str) -> PathBuf {
-    data_dir().join("hashes").join(format!("{project}__{source}__{}.json", slug(branch)))
+    crate::jsstr::node_join(&data_dir(), &["hashes", &format!("{project}__{source}__{}.json", slug(branch))])
 }
 
 fn load_hashes(path: &Path) -> HashMap<String, String> {
@@ -143,7 +143,7 @@ fn save_hashes(path: &Path, hashes: &HashMap<String, String>) -> Result<()> {
 }
 
 pub(crate) fn cursor_path(project: &str, source: &str) -> PathBuf {
-    data_dir().join("cursors").join(format!("{project}__{source}.json"))
+    crate::jsstr::node_join(&data_dir(), &["cursors", &format!("{project}__{source}.json")])
 }
 
 pub(crate) fn now_iso() -> String {

@@ -1,6 +1,5 @@
 //! Which files get indexed. Mirrors `walkRepoFiles` and `getLanguage` in `src/chunker.ts`, and
 //! `src/ignore-rules.ts`, including node-ignore's rule that an ignored parent can't be re-included.
-use crate::config::data_dir;
 use crate::jsstr::js_trim;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::{Path, PathBuf};
@@ -137,7 +136,7 @@ impl IgnoreRules {
             collect(&text, &mut force_patterns);
         }
         if let (Some(p), Some(s)) = (project, source) {
-            if let Some(text) = read_lossy(&data_dir().join("ignores").join(p).join(format!("{s}.gitignore"))) {
+            if let Some(text) = read_lossy(&crate::manage::ignore_path(p, s)) {
                 if !text.is_empty() {
                     add_all(&mut b, &text);
                     has = true;

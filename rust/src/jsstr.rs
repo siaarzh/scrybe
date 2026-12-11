@@ -25,6 +25,35 @@ pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_space)
 }
 
+/// Node's `path.join(base, ...parts)`: an absolute part stays under `base`, and `.`/`..` are folded.
+pub fn node_join(base: &std::path::Path, parts: &[&str]) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut root = String::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in base.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => root.push_str(&c.as_os_str().to_string_lossy()),
+            Component::Normal(n) => out.push(n.to_string_lossy().into_owned()),
+            Component::ParentDir => out.push("..".into()),
+            Component::CurDir => {}
+        }
+    }
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    for part in parts {
+        for piece in part.split(seps) {
+            match piece {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                // Built as text: a `PathBuf::push` of "C:" or "/x" would replace what came before.
+                p => out.push(p.to_string()),
+            }
+        }
+    }
+    std::path::PathBuf::from(format!("{root}{}", out.join(std::path::MAIN_SEPARATOR_STR)))
+}
+
 /// `parseInt(s, 10)`: the number `s` starts with, `None` for NaN.
 pub fn parse_int(s: &str) -> Option<f64> {
     let s = s.trim_start_matches(is_js_space);
@@ -150,6 +179,25 @@ pub fn js_join(items: &[serde_json::Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Expected paths from Node's `path.join`.
+    #[cfg(unix)]
+    #[test]
+    fn paths_join_as_node_does() {
+        let base = std::path::Path::new("/data/scrybe");
+        for (parts, want) in [
+            (&["ignores", "/tmp/x", "s.gitignore"][..], "/data/scrybe/ignores/tmp/x/s.gitignore"),
+            (&["ignores", "p", "/home/u/foo.gitignore"], "/data/scrybe/ignores/p/home/u/foo.gitignore"),
+            (&["ignores", "../x", "s.gitignore"], "/data/scrybe/x/s.gitignore"),
+            (&["ignores", "p", "a/b.gitignore"], "/data/scrybe/ignores/p/a/b.gitignore"),
+            (&["hashes", "/abs__src__main.json"], "/data/scrybe/hashes/abs__src__main.json"),
+            (&["cursors", "../../../../etc__x.json"], "/etc__x.json"),
+            (&["ignores", "./p/./q", "s.gitignore"], "/data/scrybe/ignores/p/q/s.gitignore"),
+            (&["ignores", "p//q", "s.gitignore"], "/data/scrybe/ignores/p/q/s.gitignore"),
+        ] {
+            assert_eq!(node_join(base, parts), std::path::PathBuf::from(want), "{parts:?}");
+        }
+    }
 
     #[test]
     fn join_follows_javascript() {
