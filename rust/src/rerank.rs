@@ -453,7 +453,7 @@ async fn local_scores<T: Rerankable>(model: &str, query: &str, candidates: &[T])
     crate::embed::ensure_model(model, None).await?;
     let passages: Vec<String> = candidates.iter().map(|c| if js_len(c.content()) > LOCAL_MAX_PASSAGE_CHARS { js_slice(c.content(), LOCAL_MAX_PASSAGE_CHARS) } else { c.content().to_string() }).collect();
     let (model, query) = (model.to_string(), query.to_string());
-    tokio::task::spawn_blocking(move || cross_encoder(&model)?.score(&query, &passages)).await?
+    crate::jobs::blocking(move || cross_encoder(&model)?.score(&query, &passages)).await?
 }
 
 #[cfg(test)]

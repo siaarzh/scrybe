@@ -503,10 +503,42 @@ fn provider_of(project: &str, source: Option<&str>) -> Option<&'static str> {
     registry::resolve_embedding(source).ok().map(|e| if e.local { "local" } else { "api" })
 }
 
+tokio::task_local! {
+    static IN_WORK: ();
+}
+
+thread_local! {
+    static IN_WORK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a panic here becomes a job's or a call's own error, so it isn't a crash of the server.
+pub(crate) fn panic_is_caught() -> bool {
+    IN_WORK.try_with(|_| ()).is_ok() || IN_WORK_THREAD.with(|c| c.get())
+}
+
+/// `spawn_blocking` whose panics count as the calling work's own, as they would be in a single thread.
+pub(crate) fn blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_WORK_THREAD.with(|c| c.set(self.0));
+        }
+    }
+    let in_work = panic_is_caught();
+    tokio::task::spawn_blocking(move || {
+        let _reset = Reset(IN_WORK_THREAD.with(|c| c.replace(in_work)));
+        f()
+    })
+}
+
 /// A panic counts as the work's own error.
 pub(crate) async fn caught<T>(work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     use futures::FutureExt;
-    std::panic::AssertUnwindSafe(work).catch_unwind().await.unwrap_or_else(|p| {
+    IN_WORK.scope((), std::panic::AssertUnwindSafe(work).catch_unwind()).await.unwrap_or_else(|p| {
         let text = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
         Err(anyhow::anyhow!("{}", text.unwrap_or_else(|| "the job stopped unexpectedly".into())))
     })
@@ -996,8 +1028,8 @@ impl Queue {
     fn on_progress(&self, job_id: &str, task: usize, p: index::Progress, written: &Mutex<Option<std::time::Instant>>) {
         let mut persist = None;
         let counts = match p {
-            index::Progress::Start { files } => Some((Some(files), 0, 0, true)),
-            index::Progress::Batch { files, chunks } => Some((None, files, chunks, false)),
+            index::Progress::Start { files, .. } => Some((Some(files), 0, 0, true)),
+            index::Progress::Batch { files, chunks, .. } => Some((None, files, chunks, false)),
             index::Progress::End { files, chunks } => Some((None, files, chunks, true)),
             _ => None,
         };
@@ -1387,6 +1419,19 @@ mod tests {
         assert_eq!(formatted.to_string(), "boom 2");
         assert_eq!(caught(async { Ok(3) }).await.unwrap(), 3);
         assert_eq!(caught::<()>(async { anyhow::bail!("plain") }).await.unwrap_err().to_string(), "plain");
+    }
+
+    #[tokio::test]
+    async fn only_panics_outside_work_are_crashes() {
+        assert!(!panic_is_caught());
+        assert!(caught(async { Ok(panic_is_caught()) }).await.unwrap());
+        assert!(caught(async { Ok(blocking(panic_is_caught).await?) }).await.unwrap());
+        assert!(!blocking(panic_is_caught).await.unwrap());
+        // A pooled thread that ran work, panic included, doesn't keep the mark.
+        let _ = caught(async { blocking(|| -> () { panic!("in work") }).await.map_err(|e| anyhow::anyhow!("{e}")) }).await;
+        for _ in 0..8 {
+            assert!(!blocking(panic_is_caught).await.unwrap());
+        }
     }
 
     #[test]

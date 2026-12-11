@@ -446,7 +446,7 @@ pub async fn ensure_model(model: &str, progress: Option<DownloadProgress>) -> Re
     // Another process sharing this cache may be downloading the same files: wait for it, then
     // fetch only what it left, so two writers never share a partial file.
     let lock_path = dir.join(".download.lock");
-    let _file_lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+    let _file_lock = crate::jobs::blocking(move || -> std::io::Result<std::fs::File> {
         std::fs::create_dir_all(lock_path.parent().unwrap())?;
         let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
         f.lock()?;
@@ -484,7 +484,7 @@ pub async fn embed_passages(model: &str, prefix: &str, texts: Vec<String>, max_c
     let mut turn = Some(options.turn().await?);
     ensure_model(model, options.download_progress()).await?;
     let (model, prefix, options, rt) = (model.to_string(), prefix.to_string(), options.clone(), tokio::runtime::Handle::current());
-    tokio::task::spawn_blocking(move || {
+    crate::jobs::blocking(move || {
         let threads = options.gate.as_ref().and_then(|g| g.threads()).or_else(crate::brake::fixed_threads).unwrap_or_else(thread_count);
         let e = embedder(&model, threads).map_err(|e| anyhow!("{}", classify_load_error(&format!("{e:#}"))))?;
         let budget = token_budget();
@@ -683,7 +683,7 @@ pub async fn embed_query(model: &str, prefix: &str, query: &str) -> Result<Vec<f
         );
     }
     let (model, text) = (model.to_string(), format!("{prefix}{}", cap_text(query)));
-    tokio::task::spawn_blocking(move || embedder(&model, thread_count())?.embed(&text)).await?
+    crate::jobs::blocking(move || embedder(&model, thread_count())?.embed(&text)).await?
 }
 
 #[cfg(test)]

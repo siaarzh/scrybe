@@ -52,10 +52,10 @@ pub enum Progress {
     Embed(usize),
     /// First-use model download, 0 to 99.
     Download(u8),
-    /// Embedding begins, with this many files to do.
-    Start { files: usize },
-    /// Files and chunks done so far, after each batch.
-    Batch { files: usize, chunks: usize },
+    /// Embedding begins, with this many files to do and their size on disk (0 when not known).
+    Start { files: usize, bytes: u64 },
+    /// Files, chunks and bytes embedded so far, after each batch, and this batch's bytes and time.
+    Batch { files: usize, chunks: usize, bytes: u64, batch_bytes: u64, batch_ms: u64 },
     /// Embedding is over.
     End { files: usize, chunks: usize },
 }
@@ -365,9 +365,10 @@ impl Run<'_> {
             self.seen_files.insert(key.clone());
             self.prepared += chunks.len();
         }
-        self.options.report(Progress::Embed(self.prepared));
-        self.options.report(Progress::Batch { files: self.seen_files.len(), chunks: self.prepared });
         self.bytes_embedded += batch_bytes;
+        self.options.report(Progress::Embed(self.prepared));
+        let batch_ms = batch_started.elapsed().as_millis() as u64;
+        self.options.report(Progress::Batch { files: self.seen_files.len(), chunks: self.prepared, bytes: self.bytes_embedded, batch_bytes, batch_ms });
         self.records.embedded(chunk_count, batch_started.elapsed(), self.prepared);
         self.phase.add_work(&[
             ("batches", 1),
@@ -593,7 +594,7 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
         .sum();
     stale_phase.set_work(json!({ "files_to_reindex": to_index.len(), "files_to_remove": to_remove.len(), "known_chunk_ids": known.len(), "bytes_to_read": bytes_to_read }));
     stale_phase.end(Outcome::Ok);
-    options.report(Progress::Start { files: to_index.len() });
+    options.report(Progress::Start { files: to_index.len(), bytes: bytes_to_read });
 
     let ceiling = env_int("SCRYBE_EMBED_BATCH_SIZE").map_or(100, |n| n as usize);
     let delay_ms = env_int("SCRYBE_EMBED_BATCH_DELAY_MS").map_or(0, |n| n as u64);
@@ -632,7 +633,7 @@ async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, 
             };
             let lang = scan::language_of(&rel).unwrap_or("").to_string();
             let (p, s, r) = (project_id.to_string(), source_id.to_string(), rel.clone());
-            let chunks = tokio::task::spawn_blocking(move || {
+            let chunks = crate::jobs::blocking(move || {
                 let text = normalize_content(&text);
                 chunk::chunk_file(&p, &s, &r, &text, &lang, Some(max_chars), sizes)
             })

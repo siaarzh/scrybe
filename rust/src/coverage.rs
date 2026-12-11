@@ -383,7 +383,7 @@ fn build_note(entries: &[Entry]) -> Option<String> {
 /// What a search's caller should know about the index it read. Never fails the search.
 pub async fn note(project: &str, kind: &'static str, only: Option<&str>, branch: Option<&str>) -> Option<String> {
     let (project, only, branch) = (project.to_string(), only.map(String::from), branch.map(String::from));
-    let read = tokio::task::spawn_blocking(move || searched(&project, kind, only.as_deref(), branch.as_deref())).await;
+    let read = crate::jobs::blocking(move || searched(&project, kind, only.as_deref(), branch.as_deref())).await;
     match read.map_err(anyhow::Error::from).and_then(|r| r) {
         Ok(entries) => build_note(&entries),
         Err(e) => {

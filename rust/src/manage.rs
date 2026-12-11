@@ -197,7 +197,8 @@ pub fn load(path: &Path) -> Option<String> {
 }
 
 fn rule_lines(content: &str) -> impl Iterator<Item = &str> {
-    content.split('\n').map(str::trim).filter(|t| !t.is_empty() && !t.starts_with('#'))
+    // JavaScript's trim, which also drops a byte-order mark.
+    content.split('\n').map(js_trim).filter(|t| !t.is_empty() && !t.starts_with('#'))
 }
 
 /// `countRules`.
@@ -275,6 +276,15 @@ pub fn list_private_ignores(a: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_are_counted_as_today() {
+        // Expected from today's countRules and isMissingOrEmpty, run in Node.
+        let cases = [("\u{FEFF}# a\n# b\n", 0, true), ("\u{FEFF}foo\n", 1, false), ("\u{85}\n", 1, false), (" x \r\n#y\r\n\r\n", 1, false), ("", 0, true), ("\u{A0}\n\u{2028}\n", 0, true)];
+        for (text, rules, empty) in cases {
+            assert_eq!((count_rules(Some(text)), missing_or_empty(Some(text))), (rules, empty), "{text:?}");
+        }
+    }
 
     #[test]
     fn hash_files_go_with_their_source_and_nothing_outside_the_folder_does() {

@@ -520,9 +520,69 @@ pub fn generate_scrybeignore(root: &Path) -> Option<String> {
 
 // ─── Progress line ───────────────────────────────────────────────────────────
 
-/// `formatProgressLine` with what the native indexer reports: chunks so far, no byte totals.
-fn progress_line(idx: usize, total: usize, project: &str, chunks: usize) -> String {
-    let line = format!("[{idx}/{total}] {project} — {chunks} chunks · estimating...");
+/// `ProgressState`.
+#[derive(Default, Clone, Debug)]
+struct LineState {
+    files_done: usize,
+    files_total: Option<usize>,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+    chunks: usize,
+    bytes_per_s: Option<f64>,
+}
+
+impl LineState {
+    /// The wizard's `onProgress`: totals at the start of each source, counts and speed after each batch.
+    fn take(&mut self, p: crate::index::Progress) -> bool {
+        match p {
+            crate::index::Progress::Start { files, bytes } => {
+                self.files_total = Some(files);
+                self.bytes_total = (bytes > 0).then_some(bytes);
+                false
+            }
+            crate::index::Progress::Batch { files, chunks, bytes, batch_bytes, batch_ms } => {
+                self.files_done = files;
+                self.bytes_done = bytes;
+                self.chunks = chunks;
+                if batch_bytes > 0 && batch_ms > 0 {
+                    self.bytes_per_s = Some(throughput(self.bytes_per_s, batch_bytes, batch_ms));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `updateThroughput`: bytes a second, smoothed over batches.
+fn throughput(prev: Option<f64>, batch_bytes: u64, batch_ms: u64) -> f64 {
+    let sample = batch_bytes as f64 / batch_ms as f64 * 1000.0;
+    prev.map_or(sample, |p| 0.3 * sample + 0.7 * p)
+}
+
+/// `formatEta`.
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "estimating...".into();
+    }
+    if seconds < 60.0 {
+        return format!("~{}s remaining", seconds.ceil());
+    }
+    let min = (seconds / 60.0).floor();
+    format!("~{min}m {}s remaining", (seconds - min * 60.0).ceil())
+}
+
+/// `formatProgressLine`.
+fn progress_line(idx: usize, total: usize, project: &str, s: &LineState) -> String {
+    let pct = match s.files_total {
+        Some(t) if t > 0 => format!("{}%", (s.files_done as f64 / t as f64 * 100.0).floor().min(100.0)),
+        _ => format!("{} chunks", s.chunks),
+    };
+    let eta = match (s.bytes_total, s.bytes_per_s) {
+        (Some(t), Some(bps)) => format_eta((t as f64 - s.bytes_done as f64) / bps),
+        _ => "estimating...".into(),
+    };
+    let line = format!("[{idx}/{total}] {project} — {pct} · {eta}");
     if crate::jsstr::js_len(&line) > 80 {
         js_slice(&line, 79) + "…"
     } else {
@@ -665,7 +725,8 @@ fn project_id_for(path: &Path) -> String {
 
 /// Leaves as an uncaught error leaves today's command: the message on stderr, code 1.
 fn crash(e: anyhow::Error) -> ! {
-    eprintln!("Error: {e:#}");
+    // Today's throw reaches the entry point's handler, `scrybe error: ${err}`.
+    eprintln!("scrybe error: Error: {e:#}");
     std::process::exit(1)
 }
 
@@ -872,13 +933,13 @@ pub async fn run_wizard(store: crate::store::Store, register_only: bool) {
         let Some(go) = prompt::confirm(&format!("Index — Index {total} repo(s) now? (may take 1–5 min depending on repo size)"), true) else { return cancelled() };
         if go {
             for (i, id) in registered_now.iter().enumerate() {
-                let spin = std::sync::Arc::new(prompt::Spinner::start(&progress_line(i + 1, total, id, 0)));
-                let chunks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let (s2, c2, id2) = (spin.clone(), chunks.clone(), id.clone());
+                let spin = std::sync::Arc::new(prompt::Spinner::start(&progress_line(i + 1, total, id, &LineState::default())));
+                let state = std::sync::Arc::new(std::sync::Mutex::new(LineState::default()));
+                let (s2, st2, id2) = (spin.clone(), state.clone(), id.clone());
                 let sink = crate::index::ProgressSink(std::sync::Arc::new(move |p| {
-                    if let crate::index::Progress::Embed(n) = p {
-                        c2.store(n, std::sync::atomic::Ordering::SeqCst);
-                        s2.message(&progress_line(i + 1, total, &id2, n));
+                    let mut st = st2.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.take(p) {
+                        s2.message(&progress_line(i + 1, total, &id2, &st));
                     }
                 }));
                 let options = crate::index::Options { progress: Some(sink), ..Default::default() };
@@ -891,7 +952,7 @@ pub async fn run_wizard(store: crate::store::Store, register_only: bool) {
                 }
                 let line = match failed {
                     Some(e) => format!("[{}/{total}] {id} failed: {e}", i + 1),
-                    None => format!("[{}/{total}] {id} — {} chunks indexed", i + 1, chunks.load(std::sync::atomic::Ordering::SeqCst)),
+                    None => format!("[{}/{total}] {id} — {} chunks indexed", i + 1, state.lock().unwrap_or_else(|e| e.into_inner()).chunks),
                 };
                 spin.stop(&line);
             }
@@ -1109,6 +1170,44 @@ pub async fn doctor_tool(store: &crate::store::Store, a: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_line_matches_today() {
+        // Expected lines from today's formatProgressLine and updateThroughput, run in Node on the same inputs.
+        type Case<'a> = (usize, usize, &'a str, usize, Option<usize>, u64, Option<u64>, usize, &'a [(u64, u64)], &'a str);
+        let long = "x".repeat(90);
+        let cases: [Case; 8] = [
+            (1, 1, "proj", 0, None, 0, None, 0, &[], "[1/1] proj — 0 chunks · estimating..."),
+            (1, 2, "proj", 3, Some(10), 1000, Some(5000), 40, &[], "[1/2] proj — 30% · estimating..."),
+            (2, 2, "p", 3, Some(10), 1000, Some(5000), 40, &[(2000, 500)], "[2/2] p — 30% · ~1s remaining"),
+            (1, 1, "proj", 10, Some(10), 9000, Some(5000), 400, &[(2000, 500), (100, 3)], "[1/1] proj — 100% · estimating..."),
+            (1, 1, "proj", 7, Some(9), 100, Some(10_000_000), 20, &[(2000, 500), (50000, 7000)], "[1/1] proj — 77% · ~33m 44s remaining"),
+            (1, 1, &long, 1, Some(3), 10, Some(1000), 5, &[(100, 1000)], "[1/1] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"),
+            (1, 1, "proj", 1, Some(3), 10, Some(600_010), 5, &[(10000, 1000)], "[1/1] proj — 33% · ~1m 0s remaining"),
+            (1, 1, "proj", 0, Some(0), 0, None, 12, &[(10, 1)], "[1/1] proj — 12 chunks · estimating..."),
+        ];
+        for (idx, total, id, fd, ft, bd, bt, ch, batches, want) in cases {
+            let bps = batches.iter().fold(None, |p, &(b, ms)| Some(throughput(p, b, ms)));
+            let s = LineState { files_done: fd, files_total: ft, bytes_done: bd, bytes_total: bt, chunks: ch, bytes_per_s: bps };
+            assert_eq!(progress_line(idx, total, id, &s), want);
+        }
+    }
+
+    #[test]
+    fn progress_state_follows_the_indexer() {
+        use crate::index::Progress;
+        let mut s = LineState::default();
+        assert!(!s.take(Progress::Start { files: 4, bytes: 8000 }));
+        assert!(!s.take(Progress::Embed(10)));
+        assert!(s.take(Progress::Batch { files: 1, chunks: 10, bytes: 2000, batch_bytes: 2000, batch_ms: 1000 }));
+        assert_eq!(progress_line(1, 1, "p", &s), "[1/1] p — 25% · ~3s remaining");
+        // A batch with no time keeps the last speed, as `if (r.batchBytes && r.batchDurationMs)` does.
+        assert!(s.take(Progress::Batch { files: 2, chunks: 20, bytes: 4000, batch_bytes: 2000, batch_ms: 0 }));
+        assert_eq!(s.bytes_per_s, Some(2000.0));
+        // A source with no size total has no estimate.
+        s.take(Progress::Start { files: 2, bytes: 0 });
+        assert_eq!(progress_line(1, 1, "p", &s), "[1/1] p — 100% · estimating...");
+    }
 
     fn sel(provider: &str, key: &str, model: &str) -> Selection {
         Selection { provider: provider.into(), api_key: key.into(), model: model.into(), ..Default::default() }

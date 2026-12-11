@@ -1340,7 +1340,10 @@ fn raise_handle_limit() {
 fn record_panics() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        jobs::diag(crash_record(info.payload_as_str().unwrap_or("panic"), info.location().map(|l| l.to_string())));
+        // Today's build records only what nothing caught; a job's or a call's failure is its own error.
+        if !jobs::panic_is_caught() {
+            jobs::diag(crash_record(info.payload_as_str().unwrap_or("panic"), info.location().map(|l| l.to_string())));
+        }
         before(info);
     }));
 }
@@ -1488,7 +1491,7 @@ pub async fn serve(store: Store) -> Result<()> {
         };
         let d = d.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(socket, d).await {
+            if let Err(e) = jobs::caught(handle(socket, d)).await {
                 eprintln!("request failed: {e:#}");
             }
         });
