@@ -29,6 +29,10 @@ const WATCH_HEALTH_WAIT: Duration = Duration::from_secs(10);
 const UPGRADE_BOUNDARY: [u64; 3] = [0, 34, 0];
 const OUT_OF_DATE: &str = "Run: scrybe daemon restart --force   (then reconnect)\n\nscrybe v0.34.0 upgraded lancedb. The running daemon is still on the old version\nand cannot use the new on-disk format helpers. Stop + start refreshes the daemon\nwith the new lancedb binary. Existing data is preserved (lancedb 0.27 reads\n0.14-written tables transparently).\n\nIf the stop command fails with EPERM on Windows, close all Claude Code / IDE\nsessions first — they hold the lancedb native binding open.";
 const RESTART_START_AFTER: Duration = Duration::from_secs(2);
+// The offline `init` answers, word for word as today's.
+const INIT_STARTED: &str = "The scrybe daemon has been started. Reconnect Claude Code (or your MCP client) to get the full tool surface. Then call `init` again with your provider settings to complete configuration.";
+const INIT_NO_CONFIG: &str = "Scrybe is not configured yet. Run `scrybe init` from the command line to walk through provider setup, then start the daemon with `scrybe daemon start` and reconnect.";
+const INIT_NO_SERVER: &str = "Scrybe is configured but the daemon could not be started automatically. Run `scrybe daemon start` from the command line, then reconnect to get the full tool surface.";
 
 fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SCRYBE_DATA_DIR").filter(|d| !d.is_empty()) {
@@ -42,6 +46,55 @@ fn data_dir() -> PathBuf {
     } else {
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share")).join("scrybe")
     }
+}
+
+/// `isContainer`: Docker, Kubernetes, LXC and WSL2, where today's never starts a server itself.
+fn in_container() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+        || std::fs::read_to_string("/proc/1/cgroup").is_ok_and(|c| ["docker", "kubepods", "lxc"].iter().any(|k| c.contains(k)))
+        || std::env::var_os("WSL_DISTRO_NAME").is_some_and(|v| !v.is_empty())
+}
+
+/// `readScrybeConfig() !== null`: the file is there and passes today's checks. A broken one counts as no setup.
+fn config_present() -> bool {
+    std::fs::read_to_string(data_dir().join("config.json")).is_ok_and(|raw| config_valid(&raw))
+}
+
+/// `validateScrybeConfig`, on raw JSON. Arrays count as objects there; only an empty one gets through here.
+fn config_valid(raw: &str) -> bool {
+    // JSON.parse keeps the last of repeated keys.
+    let field = |obj: &str, key: &str| json::fields(obj).and_then(|f| f.into_iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()));
+    let is_obj = |v: &str| v.starts_with('{') || v.trim() == "[]";
+    let is_str = |v: &str| v.starts_with('"');
+    let is_num = |v: &str| v.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+    if json::fields(raw).is_none() || !field(raw, "schema_version").is_some_and(|v| is_num(&v)) {
+        return false;
+    }
+    let Some(presets) = field(raw, "embedding_presets").filter(|v| is_obj(v)) else { return false };
+    for (_, p) in json::fields(&presets).unwrap_or_default() {
+        if !p.starts_with('{') {
+            return false;
+        }
+        let provider = field(p, "provider");
+        if !provider.as_deref().is_some_and(is_str) || !field(p, "model").as_deref().is_some_and(is_str) {
+            return false;
+        }
+        if let Some(pt) = field(p, "prompt_template") {
+            if !pt.starts_with('{') || !field(&pt, "query").as_deref().is_some_and(is_str) || !field(&pt, "passage").as_deref().is_some_and(is_str) {
+                return false;
+            }
+        }
+        if field(p, "max_input_tokens").is_some_and(|v| !is_num(&v)) || ["credentials", "credentials_from"].iter().any(|k| field(p, k).is_some_and(|v| !is_str(&v))) {
+            return false;
+        }
+        if let Some(enc) = field(p, "encoding_format") {
+            if enc != r#""float""# || provider.as_deref() != Some(r#""custom""#) {
+                return false;
+            }
+        }
+    }
+    let Some(a) = field(raw, "assignments").filter(|v| v.starts_with('{')) else { return false };
+    field(&a, "code_preset").is_some_and(|v| is_str(&v)) && field(&a, "text_preset").is_some_and(|v| is_str(&v))
 }
 
 /// A child inherits every inheritable handle on Windows, so the server would hold the client's pipes open after the relay exits.
@@ -394,6 +447,8 @@ impl<W: Write + Send> Relay<W> {
 
     /// A port with a live server, starting one if allowed. Only one thread does this at a time.
     fn ensure(&self, budget: Duration, may_start: bool) -> Option<u16> {
+        // Today's `ensureRunning` gives up at once when it may not start one: one look, no wait.
+        let budget = if may_start && self.auto_start { budget } else { Duration::ZERO };
         let mut last_start = self.start_gate.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + budget;
         loop {
@@ -497,10 +552,18 @@ impl<W: Write + Send> Relay<W> {
     }
 
     fn list_tools(&self) -> String {
+        // Today's answers later lists from the session it resolved; a failed call or the watcher moves it on.
+        let cached = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.mode == Mode::Serving { st.tools.clone() } else { None }
+        };
+        if let Some(tools) = cached {
+            return format!(r#"{{"tools":{tools}}}"#);
+        }
         let first = self.cold_budget_once();
         let may_start = first.is_some_and(|b| !b.is_zero());
         let port = self.ensure(first.unwrap_or(Duration::ZERO), may_start);
-        let config_present = data_dir().join("config.json").exists();
+        let config_present = config_present();
         let Some(m) = port.and_then(|p| self.manifest(p)) else {
             let why = match port {
                 Some(p) => format!("the server on port {p} sent no tool list"),
@@ -537,7 +600,10 @@ impl<W: Write + Send> Relay<W> {
     }
 
     fn call_tool(&self, name_raw: &str, args: &str) -> String {
-        let budget = self.cold_budget_once().unwrap_or(CALL_START_BUDGET);
+        // A start is tried on the first call, and once more when a serving session loses its server. Once offline,
+        // today's answers at once and leaves the restart to the watcher or to `init`.
+        let offline = self.state.lock().unwrap_or_else(|e| e.into_inner()).mode == Mode::Degraded;
+        let budget = self.cold_budget_once().unwrap_or(if offline { Duration::ZERO } else { CALL_START_BUDGET });
         let may_start = !budget.is_zero();
         let mut tried = None;
         let mut failure = String::from("scrybe server is not running");
@@ -584,13 +650,14 @@ impl<W: Write + Send> Relay<W> {
             "doctor" => error_result("The scrybe server isn't reachable and the relay can't run the health check itself. Run: scrybe doctor"),
             "init" => {
                 let (ok, status, message) = if self.ensure(INIT_START_BUDGET, self.auto_start).is_some() {
-                    (true, "daemon_started", "The scrybe daemon has been started. Then call `init` again with your provider settings to complete configuration.")
-                } else if !data_dir().join("config.json").exists() {
-                    (false, "config_missing", "Scrybe is not configured yet. Run `scrybe init` from the command line, then start the daemon with `scrybe daemon start` and reconnect.")
+                    (true, "daemon_started", INIT_STARTED)
+                } else if !config_present() {
+                    (false, "config_missing", INIT_NO_CONFIG)
                 } else {
-                    (false, "daemon_unavailable", "Scrybe is configured but the daemon could not be started automatically. Run `scrybe daemon start` from the command line, then reconnect.")
+                    (false, "daemon_unavailable", INIT_NO_SERVER)
                 };
-                text_result(&format!(r#"{{"ok":{ok},"status":{},"message":{}}}"#, json::quote(status), json::quote(message)), !ok)
+                // Guidance, not a failed call: today's answers all three as a plain result.
+                text_result(&format!(r#"{{"ok":{ok},"status":{},"message":{}}}"#, json::quote(status), json::quote(message)), false)
             }
             _ => error_result(&format!("The scrybe server isn't reachable ({failure}). Run: scrybe daemon start")),
         }
@@ -751,7 +818,7 @@ pub fn run(start_cmd: Vec<String>) -> ! {
         out: Mutex::new(std::io::stdout()),
         client_id: format!("relay:{}:{started}", std::process::id()),
         start_cmd,
-        auto_start: std::env::var("SCRYBE_NO_AUTO_DAEMON").as_deref() != Ok("1"),
+        auto_start: std::env::var("SCRYBE_NO_AUTO_DAEMON").as_deref() != Ok("1") && !in_container(),
         cold_budget: cold_budget_from(std::env::var("SCRYBE_MCP_COLD_START_WAIT_MS").ok()),
         version: VERSION,
         poll_for: wait_from(std::env::var("SCRYBE_MCP_LISTCHANGED_POLL_CEILING_MS").ok(), POLL_FOR_MS),
@@ -971,6 +1038,40 @@ mod tests {
             starter_running: Arc::new(AtomicBool::new(false)),
             resolved: AtomicBool::new(false),
         })
+    }
+
+    #[test]
+    fn a_config_counts_as_setup_when_todays_checks_pass() {
+        // Expected answers from today's readScrybeConfig() !== null, run in Node on the same files.
+        let cases: [(&str, bool); 24] = [
+            ("{}", false),
+            ("[]", false),
+            ("not json", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{},\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}}", true),
+            ("{\"schema_version\":\"1\",\"embedding_presets\":{},\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":null,\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":[],\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":\"x\"},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\",\"prompt_template\":{\"query\":\"q\"}}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\",\"prompt_template\":{\"query\":\"q\",\"passage\":\"p\"}}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\",\"max_input_tokens\":\"5\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\",\"max_input_tokens\":512,\"credentials\":\"K\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"local\",\"model\":\"m\",\"credentials_from\":null}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"custom\",\"model\":\"m\",\"encoding_format\":\"float\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"openai\",\"model\":\"m\",\"encoding_format\":\"float\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{\"l\":{\"provider\":\"custom\",\"model\":\"m\",\"encoding_format\":\"base64\"}},\"assignments\":{\"code_preset\":\"l\",\"text_preset\":\"l\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{},\"assignments\":{\"code_preset\":\"a\"}}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{},\"assignments\":[]}", false),
+            ("{\"schema_version\":1,\"embedding_presets\":{}}", false),
+            ("{\"schema_version\":\"x\",\"schema_version\":2,\"embedding_presets\":{},\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}}", true),
+            ("{\"schema_version\":1,\"embedding_presets\":{},\"assignments\":{\"code_preset\":\"a\",\"text_preset\":\"b\"}} trailing", false),
+            ("  {\"schema_version\": -1, \"embedding_presets\": {}, \"assignments\": {\"code_preset\": \"a\", \"text_preset\": \"b\"}}\n", true),
+        ];
+        for (i, (raw, want)) in cases.iter().enumerate() {
+            assert_eq!(config_valid(raw), *want, "case {i}: {raw}");
+        }
     }
 
     fn written(r: &Relay<Vec<u8>>) -> String {
