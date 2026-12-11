@@ -134,7 +134,8 @@ pub fn build(env: impl Fn(&str) -> Option<String>, warn: &mut dyn FnMut(String))
         return cfg;
     }
     if env("SCRYBE_RERANK_PROVIDER").as_deref() == Some("local") {
-        cfg.backend = Some(Backend::Local { model: env("SCRYBE_RERANK_MODEL").unwrap_or_else(|| DEFAULT_LOCAL_MODEL.into()) });
+        // `rerankModel || default`: an empty name falls back too.
+        cfg.backend = Some(Backend::Local { model: env("SCRYBE_RERANK_MODEL").filter(|m| !m.is_empty()).unwrap_or_else(|| DEFAULT_LOCAL_MODEL.into()) });
         return cfg;
     }
     if let Some(url) = env("SCRYBE_RERANK_BASE_URL").filter(|v| !v.is_empty()) {
@@ -542,6 +543,7 @@ mod tests {
     fn config_follows_todays_precedence() {
         assert_eq!(cfg_from(&[]).0.backend, None);
         assert_eq!(cfg_from(&[("SCRYBE_RERANK", "true"), ("SCRYBE_RERANK_PROVIDER", "local")]).0.backend, Some(Backend::Local { model: DEFAULT_LOCAL_MODEL.into() }));
+        assert_eq!(cfg_from(&[("SCRYBE_RERANK", "true"), ("SCRYBE_RERANK_PROVIDER", "local"), ("SCRYBE_RERANK_MODEL", "")]).0.backend, Some(Backend::Local { model: DEFAULT_LOCAL_MODEL.into() }));
         let (c, w) = cfg_from(&[("SCRYBE_RERANK", "true"), ("SCRYBE_RERANK_BASE_URL", "http://x/rerank")]);
         assert_eq!(c.backend, None);
         assert!(w[0].contains("SCRYBE_RERANK_MODEL is missing"));
