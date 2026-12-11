@@ -562,7 +562,10 @@ impl<W: Write + Send> Relay<W> {
         }
         let first = self.cold_budget_once();
         let may_start = first.is_some_and(|b| !b.is_zero());
-        let port = self.ensure(first.unwrap_or(Duration::ZERO), may_start);
+        // A server that answers its health check, draining or not, is used as it is, as today's does; only one
+        // that doesn't answer is waited for.
+        let answering = pidfile_port().filter(|&p| health(p, Duration::from_secs(2)) != Health::Down);
+        let port = answering.or_else(|| self.ensure(first.unwrap_or(Duration::ZERO), may_start));
         let config_present = config_present();
         let Some(m) = port.and_then(|p| self.manifest(p)) else {
             let why = match port {
