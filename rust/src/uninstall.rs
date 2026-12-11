@@ -29,7 +29,7 @@ struct Plan {
 }
 
 async fn jobs_of(port: i64) -> Option<i64> {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().ok()?;
     let status: serde_json::Value = client.get(format!("http://127.0.0.1:{port}/status")).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
     Some(status["queue"]["active"].as_i64()? + status["queue"]["pending"].as_i64()?)
 }
@@ -62,9 +62,9 @@ fn size(bytes: u64) -> String {
     if kb < 1024.0 {
         format!("{} KB", (kb + 0.5).floor())
     } else if kb < 1024.0 * 1024.0 {
-        format!("{:.1} MB", kb / 1024.0)
+        format!("{} MB", crate::tools::fixed(kb / 1024.0, 1))
     } else {
-        format!("{:.2} GB", kb / 1024.0 / 1024.0)
+        format!("{} GB", crate::tools::fixed(kb / 1024.0 / 1024.0, 2))
     }
 }
 
@@ -139,7 +139,7 @@ fn preflight(plan: &Plan) -> Vec<String> {
     for f in plan.hooks.iter().flat_map(|h| &h.1).filter(|f| !writable(f)) {
         errors.push(format!("Git hook not writable: {}", f.display()));
     }
-    if plan.data.exists() && !writable(&plan.data.join("..")) {
+    if plan.data.exists() && !writable(&crate::jsstr::node_join(&plan.data, &[".."])) {
         errors.push(format!("DATA_DIR parent not writable: {}", plan.data.display()));
     }
     errors
@@ -259,5 +259,9 @@ mod tests {
         assert_eq!(size(1536), "2 KB");
         assert_eq!(size(5 * 1024 * 1024 + 512 * 1024), "5.5 MB");
         assert_eq!(size(3 << 30), "3.00 GB");
+        // Exact ties round up, as `toFixed` does; answers from Node.
+        for (bytes, want) in [(512, "1 KB"), (5505024, "5.3 MB"), (1207959552, "1.13 GB"), (1476395008, "1.38 GB")] {
+            assert_eq!(size(bytes), want, "{bytes}");
+        }
     }
 }

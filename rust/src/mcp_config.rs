@@ -138,6 +138,10 @@ pub fn names_scrybe(file: &ConfigFile) -> bool {
 
 /// `applyMcpRemove`.
 pub fn remove(file: &ConfigFile) -> anyhow::Result<()> {
+    if !file.path.exists() {
+        eprintln!("[scrybe] applyMcpRemove: file no longer exists: {}", file.path.display());
+        return Ok(());
+    }
     create_backup(&file.path)?;
     let text = String::from_utf8_lossy(&std::fs::read(&file.path)?).into_owned();
     if file.kind == "codex" {

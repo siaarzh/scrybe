@@ -613,7 +613,7 @@ async fn refresh(project_id: Option<String>, source_id: Option<String>, branch: 
 pub(crate) fn in_container() -> bool {
     std::path::Path::new("/.dockerenv").exists()
         || std::fs::read_to_string("/proc/1/cgroup").is_ok_and(|c| c.contains("docker") || c.contains("kubepods") || c.contains("lxc"))
-        || std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::env::var_os("WSL_DISTRO_NAME").is_some_and(|v| !v.is_empty())
 }
 
 /// Ok(draining) when the server in the pidfile answers.

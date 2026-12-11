@@ -444,7 +444,6 @@ pub fn format_sources(projects: &[registry::Project]) -> String {
         .join("\n")
 }
 
-/// `x.toFixed(1)`: JavaScript rounds an exact tie up where Rust rounds it to even.
 /// `/SCRYBE_CODE_EMBEDDING_DIMENSIONS=\d+/`.
 fn dimensions_hint(m: &str) -> bool {
     m.match_indices("SCRYBE_CODE_EMBEDDING_DIMENSIONS=").any(|(i, k)| m[i + k.len()..].starts_with(|c: char| c.is_ascii_digit()))
@@ -452,13 +451,19 @@ fn dimensions_hint(m: &str) -> bool {
 
 /// `toFixed(3)`: an exact tie rounds away from zero, where `{:.3}` rounds it to even.
 pub fn fixed3(x: f64) -> String {
-    let exact = format!("{:.80}", x.abs());
-    let tail = &exact[exact.find('.').map_or(exact.len(), |p| p + 4)..];
-    let tie = tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0');
-    let v = if tie { f64::from_bits(x.abs().to_bits() + 1) } else { x.abs() };
-    format!("{}{:.3}", if x.is_sign_negative() && x != 0.0 { "-" } else { "" }, v)
+    fixed(x, 3)
 }
 
+/// `x.toFixed(digits)`.
+pub fn fixed(x: f64, digits: usize) -> String {
+    let exact = format!("{:.80}", x.abs());
+    let tail = &exact[exact.find('.').map_or(exact.len(), |p| p + 1 + digits)..];
+    let tie = tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0');
+    let v = if tie { f64::from_bits(x.abs().to_bits() + 1) } else { x.abs() };
+    format!("{}{:.digits$}", if x.is_sign_negative() && x != 0.0 { "-" } else { "" }, v)
+}
+
+/// `x.toFixed(1)`: JavaScript rounds an exact tie up where Rust rounds it to even.
 pub fn fixed1(x: f64) -> String {
     let tie = (x * 4.0).fract() == 0.0 && (x * 2.0).fract() != 0.0;
     format!("{:.1}", if tie { ((x * 10.0).floor() + 1.0) / 10.0 } else { x })

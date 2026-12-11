@@ -25,7 +25,7 @@
     {"name": "list", "about": "List all sources (optionally filter by project).", "aliases": ["ls"], "action": true, "after": "Examples:\n  scrybe source list\n  scrybe source list -P myrepo",
      "options": [
       ["-P, --project-id <id>", false, "Limit to a specific project"]]},
-    {"name": "add", "about": "Add an indexable source to a project (code repo, GitLab/GitHub issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.", "action": true, "after": "Examples:\n  scrybe source add -P myrepo -S code --type code --root /path/to/repo --languages ts,vue\n  scrybe source add -P myrepo -S tickets --type ticket --provider gitlab --url https://gitlab.example.com --project 42 --token $TOKEN\n  scrybe source add -P myrepo -S gh-issues --type ticket --provider github --project owner/repo --token '${SCRYBE_GITHUB_TOKEN}'\n  scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo --url https://git.example.com --project owner/repo --token '${SCRYBE_FORGEJO_TOKEN}'",
+    {"name": "add", "about": "Add an indexable source to a project (code repo, GitLab/GitHub/Forgejo issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.", "action": true, "after": "Examples:\n  scrybe source add -P myrepo -S code --type code --root /path/to/repo --languages ts,vue\n  scrybe source add -P myrepo -S tickets --type ticket --provider gitlab --url https://gitlab.example.com --project 42 --token $TOKEN\n  scrybe source add -P myrepo -S gh-issues --type ticket --provider github --project owner/repo --token '${SCRYBE_GITHUB_TOKEN}'\n  scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo --url https://git.example.com --project owner/repo --token '${SCRYBE_FORGEJO_TOKEN}'",
      "options": [
       ["-P, --project-id <id>", true, "Project ID"],
       ["-S, --source-id <id>", true, "Source ID (e.g. code, gitlab-issues)"],
@@ -108,7 +108,7 @@
       ["query", true, false, "Search query"]]}]},
   {"name": "branch", "about": "Manage indexed branches and pinned branches",
    "commands": [
-    {"name": "list", "about": "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'.", "aliases": ["ls"], "action": true, "after": "Examples:\n  scrybe branch list -P myrepo\n  scrybe branch list -P myrepo --pinned",
+    {"name": "list", "about": "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'. `full_build_incomplete` lists branches whose last full build has not finished; their results may be partial until a later run completes.", "aliases": ["ls"], "action": true, "after": "Examples:\n  scrybe branch list -P myrepo\n  scrybe branch list -P myrepo --pinned",
      "options": [
       ["-P, --project-id <id>", true, "Project identifier"],
       ["-S, --source-id <id>", false, "Source identifier"],
