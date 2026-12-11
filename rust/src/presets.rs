@@ -120,12 +120,20 @@ pub fn read_scrybe_config() -> Result<Option<Value>> {
     Ok(Some(parsed))
 }
 
-/// `writeScrybeConfig`: two-space JSON and a final newline, renamed into place.
+/// `writeScrybeConfig`: two-space JSON and a final newline, renamed into place. Like today's write into the file,
+/// a symlinked config keeps its link and the file keeps its permissions.
 pub(crate) fn write_scrybe_config(cfg: &Value) -> Result<()> {
     std::fs::create_dir_all(data_dir())?;
-    let path = config_path();
+    write_config_at(&config_path(), cfg)
+}
+
+fn write_config_at(at: &std::path::Path, cfg: &Value) -> Result<()> {
+    let path = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(cfg)? + "\n")?;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
     std::fs::rename(&tmp, &path)?;
     Ok(())
 }
@@ -432,6 +440,28 @@ pub fn assign_preset(a: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_keeps_its_link_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("scrybe-cfglink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link) = (dir.join("real.json"), dir.join("config.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_config_at(&link, &json!({ "schema_version": 1 })).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\n  \"schema_version\": 1\n}\n");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        // No file yet: written as before.
+        let fresh = dir.join("fresh.json");
+        write_config_at(&fresh, &json!({})).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cfg() -> Value {
         json!({

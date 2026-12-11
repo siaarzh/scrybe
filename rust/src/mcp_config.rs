@@ -153,7 +153,8 @@ pub fn remove(file: &ConfigFile) -> anyhow::Result<()> {
 // ─── JSON (Claude Code, Cursor, Cline, Roo Code) ─────────────────────────────
 
 fn read_json_entry(path: &Path) -> Option<Entry> {
-    let raw = crate::jsstr::parse_json(&std::fs::read_to_string(path).ok()?).ok()?;
+    // Read as today's `readFileSync(path, "utf8")`: bad bytes become U+FFFD, the entry is still found.
+    let raw = crate::jsstr::parse_json(&String::from_utf8_lossy(&std::fs::read(path).ok()?)).ok()?;
     let servers = raw.get("mcpServers")?;
     if !(servers.is_object() || servers.is_array()) {
         return None;
@@ -293,7 +294,7 @@ fn block_end_replace(toml: &str, from: usize) -> usize {
 }
 
 fn read_toml_entry(path: &Path) -> Option<Entry> {
-    let toml = std::fs::read_to_string(path).ok()?;
+    let toml = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
     let start = toml.find(HEADER)? + HEADER.len();
     let block = &toml[start..block_end_read(&toml, start)];
     let cmd = regex::Regex::new(r#"(?m)^\s*command\s*=\s*"([^"]*)"\s*$"#).ok()?.captures(block)?.get(1)?.as_str().to_string();
@@ -365,6 +366,24 @@ fn getrandom_bytes(b: &mut [u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_with_bad_bytes_still_shows_its_entry() {
+        let dir = std::env::temp_dir().join(format!("scrybe-mcpcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("c.json");
+        let mut bytes = br#"{"note":"x"#.to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(br#"","mcpServers":{"scrybe":{"command":"npx","args":["-y"]}}}"#);
+        std::fs::write(&json, &bytes).unwrap();
+        assert_eq!(read_json_entry(&json).map(|e| e.command), Some("npx".to_string()));
+        let toml = dir.join("c.toml");
+        let mut bytes = b"# \xff\n".to_vec();
+        bytes.extend_from_slice(format!("{HEADER}\ncommand = \"npx\"\n").as_bytes());
+        std::fs::write(&toml, &bytes).unwrap();
+        assert_eq!(read_toml_entry(&toml).map(|e| e.command), Some("npx".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn json_is_written_as_javascript_writes_it() {
