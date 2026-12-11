@@ -893,7 +893,8 @@ impl Queue {
     pub async fn collect_garbage(&self, item: &Item, purge: bool) -> Result<(usize, u64)> {
         let project = registry::get_project(&item.project).ok_or_else(|| anyhow::anyhow!("Project '{}' not found", item.project))?;
         let (mut orphans, mut freed) = (0, 0);
-        for source in project.sources.iter().filter(|s| item.source.as_ref().is_none_or(|want| *want == s.source_id)) {
+        // `req.sourceId ? ... : project.sources`: an empty id means every source, as today's.
+        for source in project.sources.iter().filter(|s| item.source.as_ref().filter(|w| !w.is_empty()).is_none_or(|want| *want == s.source_id)) {
             let Some(table) = source.table_name.as_ref().filter(|_| source.kind() == "code") else { continue };
             let present = self.store.list_chunk_ids(table, &item.project).await?;
             let tagged = self.rows.tagged_chunk_ids(&item.project, &source.source_id)?;
@@ -1179,6 +1180,7 @@ impl Queue {
         if let Some(b) = &item.branch {
             event["branch"] = json!(b);
         }
+        event["durationMs"] = json!(finished - started);
         if let Some(e) = &error {
             event["error"] = json!({ "message": e });
         }

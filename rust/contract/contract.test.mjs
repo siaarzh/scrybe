@@ -4281,6 +4281,31 @@ describe("what arrives on the wire", () => {
   });
 });
 
+describe("gc with an empty source id", () => {
+  let w, c;
+  before(async () => {
+    w = await makeWorld();
+    await w.index("--full");
+    await w.index("--branch", "side");
+    // Rows only the side branch had are now tagged by nothing.
+    const db = new DatabaseSync(join(w.data, "branch-tags.db"));
+    db.prepare("DELETE FROM branch_tags WHERE branch = ?").run("side");
+    db.close();
+    ({ c } = await startedServer(w));
+  });
+  after(() => w.stop());
+
+  test("collects every source, as no source id does", async () => {
+    const { jobs } = (await c.call("gc", { project_id: "demo", source_id: "" })).value;
+    const done = await until(async () => {
+      const s = (await c.call("reindex_status", { job_id: jobs[0].job_id })).value;
+      return ["done", "failed", "cancelled"].includes(s?.status) && s;
+    }, 30_000, "the gc job");
+    assert.equal(done.status, "done", JSON.stringify(done));
+    assert.ok(JSON.parse(done.result).orphans_deleted > 0, done.result);
+  });
+});
+
 describe("empty and odd values", () => {
   let w, c;
   before(async () => {
@@ -4995,6 +5020,11 @@ describe("what the file watcher reacts to", () => {
     const id = w.logged("job.started").at(-1).detail.jobId;
     assert.ok((await c.call("list_jobs")).value.jobs.some((j) => j.job_id === id && j.status === "done"));
     assert.equal((await c.call("reindex_status", { job_id: id })).value.status, "done");
+    // Its finish event says how long it took, keyed as today's writes it.
+    const done = await until(() => w.logged("job.completed").find((e) => e.detail.jobId === id), 10_000, "the finish event");
+    assert.equal(typeof done.durationMs, "number");
+    assert.ok(done.durationMs >= 0, String(done.durationMs));
+    assert.deepEqual(Object.keys(done).filter((k) => k !== "error"), ["ts", "level", "event", "projectId", "sourceId", "branch", "durationMs", "detail"].filter((k) => k in done));
   });
 
   test("a dot-file starts a job", () => starts("a dot-file", () => writeFileSync(join(w.repo, ".eslintrc.json"), '{ "rules": {} }\n')));
