@@ -233,6 +233,23 @@ mod tests {
         assert!(Machine.cores() >= 1);
     }
 
+    /// Checks the reading against `vm_stat` and `sysctl`, and prints how a free-pages-only reading would compare.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_matches_vm_stat() {
+        let run = |cmd: &str, args: &[&str]| String::from_utf8(std::process::Command::new(cmd).args(args).output().unwrap().stdout).unwrap();
+        let vm = run("vm_stat", &[]);
+        let page: f64 = vm.split("page size of ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|n| n.parse().ok()).expect("page size");
+        let pages = |label: &str| -> f64 { vm.lines().find(|l| l.starts_with(label)).and_then(|l| l.rsplit(':').next()).map(|n| n.trim().trim_end_matches('.').parse().unwrap()).unwrap_or_else(|| panic!("{label} in {vm}")) };
+        let (free, inactive) = (pages("Pages free") * page, pages("Pages inactive") * page);
+        let total: f64 = run("sysctl", &["-n", "hw.memsize"]).trim().parse().unwrap();
+        let (available, read_total) = Machine.memory().unwrap();
+        println!("macos memory: total {:.0} MB, free pages only {:.0} MB ({:.1}%), free + inactive {:.0} MB ({:.1}%), this build reads {:.0} MB", total / 1e6, free / 1e6, 100.0 * free / total, (free + inactive) / 1e6, 100.0 * (free + inactive) / total, available / 1e6);
+        assert_eq!(read_total, total);
+        let expected = free + inactive;
+        assert!((available - expected).abs() < 0.1 * total, "read {available}, vm_stat {expected}, total {total}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_files_are_read_as_the_kernel_writes_them() {

@@ -581,6 +581,11 @@ impl Daemon {
 
     /// The tools that need the running server. None if `name` isn't one of them.
     fn run_tool(&self, name: &str, a: &Value) -> Option<Result<Value>> {
+        if matches!(name, "reindex_all" | "reindex_project" | "reindex_source") {
+            if let Err(e) = registry::embedding_gate() {
+                return Some(Err(e));
+            }
+        }
         Some(match name {
             "reindex_all" => {
                 let projects = registry::list_projects().len();

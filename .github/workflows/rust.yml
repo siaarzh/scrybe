@@ -71,6 +71,10 @@ jobs:
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
 
+      - name: Memory reading against vm_stat
+        if: runner.os == 'macOS'
+        run: cargo test --locked --bin scrybe-rs macos_memory_matches_vm_stat -- --nocapture
+
       - name: Contract suite
         run: |
           T="$(pwd)/target/debug"

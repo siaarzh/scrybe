@@ -44,6 +44,26 @@ fn holds_old_state(dir: &Path) -> bool {
     hashes || dir.join("branch-tags.db").exists() || dir.join("lancedb").exists()
 }
 
+/// What a command says when the data dir needs migrations this build doesn't carry.
+pub const TOO_OLD: &str = "[scrybe] This data dir was last used by scrybe older than v0.43 and must be upgraded first: run `npx scrybe-cli@0.56 doctor` once, then try again.";
+
+/// True when the dir was left by an install that predates the last migration: an old schema version,
+/// a missing migration id, or old state with no `schema.json` at all. An unreadable file is let through.
+pub fn too_old(dir: &Path) -> bool {
+    let text = match std::fs::read_to_string(dir.join("schema.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return holds_old_state(dir),
+        Err(_) => return false,
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let Some(version) = doc["version"].as_u64() else { return false };
+    if version < u64::from(SCHEMA_VERSION) {
+        return true;
+    }
+    let applied: Vec<&str> = doc["migrations_applied"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    MIGRATIONS.iter().any(|id| !applied.contains(id))
+}
+
 /// Write the starter `schema.json` when the dir has none and nothing else that would need migrating.
 /// Returns whether it wrote. Failures are ignored: a read-only dir must not stop a command.
 pub fn ensure_starter(dir: &Path) -> bool {
@@ -118,6 +138,29 @@ mod tests {
             assert!(!d.join("schema.json").exists(), "{name}");
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn only_a_dir_behind_the_last_migration_is_too_old() {
+        let d = scratch("tooold");
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!too_old(&d), "empty dir");
+        std::fs::create_dir_all(d.join("lancedb")).unwrap();
+        assert!(too_old(&d), "old state, no file");
+        std::fs::write(d.join("schema.json"), starter_text()).unwrap();
+        assert!(!too_old(&d), "settled file");
+        let mut extra: serde_json::Value = serde_json::from_str(&starter_text()).unwrap();
+        extra["migrations_applied"].as_array_mut().unwrap().push("a-later-one".into());
+        std::fs::write(d.join("schema.json"), extra.to_string()).unwrap();
+        assert!(!too_old(&d), "an id this build doesn't know");
+        let ten: Vec<&str> = MIGRATIONS[..10].to_vec();
+        std::fs::write(d.join("schema.json"), serde_json::json!({ "version": 4, "migrations_applied": ten }).to_string()).unwrap();
+        assert!(too_old(&d), "last migration missing");
+        std::fs::write(d.join("schema.json"), serde_json::json!({ "version": 3, "migrations_applied": MIGRATIONS }).to_string()).unwrap();
+        assert!(too_old(&d), "old version");
+        std::fs::write(d.join("schema.json"), "{not json").unwrap();
+        assert!(!too_old(&d), "unreadable file is let through");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

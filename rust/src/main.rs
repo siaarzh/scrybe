@@ -335,6 +335,11 @@ async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
         // Today's start-up migrations leave the tag database in place on a fresh dir.
         let _ = branches::open_rw(&config::data_dir().join("branch-tags.db"));
     }
+    let exempt = matches!(&cli, Some(Cli { command: Some(Command::Doctor(..) | Command::Uninstall(..) | Command::Completion { .. } | Command::DebugTokens { .. }), .. }));
+    if !exempt && schema::too_old(&config::data_dir()) {
+        eprintln!("{}", schema::TOO_OLD);
+        std::process::exit(1);
+    }
     let store = Store::new(config::Settings::from_env());
     let Some(cli) = cli else {
         eprintln!("[scrybe] in-process MCP mode is deprecated, will be removed in v0.34.0. See `scrybe daemon install`.");

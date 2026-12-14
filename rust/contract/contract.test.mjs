@@ -4953,6 +4953,16 @@ describe("a config.json with a fault", () => {
       const res = await fetch(`${base}/mcp/rpc`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: 1, method: "status", params: {} }) });
       const status = (await res.json()).result;
       assert.deepEqual([status.config_present, status.config_error, status.config_error_message, status.code_model, status.api_key_present], [true, true, message, "", false]);
+      // Today's build checks only the legacy env vars here and starts the job; this build refuses it as `index` does.
+      if (BUILD === "rust") {
+        const c = w.client();
+        await c.hello();
+        for (const [name, args] of [["reindex_project", { project_id: "demo" }], ["reindex_source", { project_id: "demo", source_id: "primary" }], ["reindex_all", {}]]) {
+          const r = await c.call(name, args);
+          assert.ok(r.isError, `${name}: ${JSON.stringify(r)}`);
+          assert.equal(r.value.error, message, name);
+        }
+      }
     } finally {
       writeFileSync(file, good);
     }
