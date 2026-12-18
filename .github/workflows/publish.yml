@@ -1,8 +1,9 @@
 name: Publish to npm
 
 # On a v* tag: builds and checks every platform through the package workflow, then publishes each platform package
-# and `scrybe-cli` keylessly (npm trusted publishing names this file), then makes the GitHub release.
-# Run by hand, it does everything except publish and release.
+# and `scrybe-cli` keylessly (npm trusted publishing names this file), then makes the GitHub release. `scrybe-cli`
+# goes out under the NPM_DIST_TAG repository variable (`latest` when unset).
+# Run by hand: mode "release" does everything except publish and release; mode "promote" moves `latest` to a version.
 
 on:
   push:
@@ -10,10 +11,19 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "release: build and check (publishes only on a tag with dry run off); promote: point latest at a version"
+        type: choice
+        options: [release, promote]
+        default: release
       dry_run:
-        description: "Build, check and assemble only; publish nothing"
+        description: "release mode: build, check and assemble only; publish nothing"
         type: boolean
         default: true
+      version:
+        description: "promote mode: the scrybe-cli version to tag latest"
+        type: string
+        default: ""
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -28,7 +38,34 @@ env:
   DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'promote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.x"
+          registry-url: "https://registry.npmjs.org"
+
+      - run: npm install -g npm@11
+
+      # Needs scrybe-cli's trusted-publisher entry on npmjs.com to allow dist-tag management.
+      - name: Point latest at the version
+        env:
+          V: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [ -n "$V" ] || { echo "::error::give the version to promote"; exit 1; }
+          [ "$(npm view "scrybe-cli@$V" version 2>/dev/null || true)" = "$V" ] || { echo "::error::scrybe-cli@$V is not on the registry"; exit 1; }
+          npm dist-tag add "scrybe-cli@$V" latest --loglevel verbose
+          npm dist-tag ls scrybe-cli
+
   version:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'promote'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -138,14 +175,16 @@ jobs:
           done
 
       - name: Publish scrybe-cli
+        env:
+          DIST_TAG: ${{ vars.NPM_DIST_TAG || 'latest' }}
         run: |
           set -euo pipefail
           if [ "$(npm view "scrybe-cli@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
             echo "scrybe-cli@$VERSION is already published: skipped"
           elif [ "$DRY_RUN" = true ]; then
-            echo "dry run: would publish scrybe-cli@$VERSION"
+            echo "dry run: would publish scrybe-cli@$VERSION under the $DIST_TAG tag"
           else
-            npm publish "$RUNNER_TEMP/tarballs/scrybe-cli-$VERSION.tgz" --provenance --access public --loglevel verbose
+            npm publish "$RUNNER_TEMP/tarballs/scrybe-cli-$VERSION.tgz" --provenance --access public --tag "$DIST_TAG" --loglevel verbose
           fi
 
       - name: Create GitHub Release from CHANGELOG
