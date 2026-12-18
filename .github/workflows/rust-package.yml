@@ -171,7 +171,8 @@ jobs:
               cd "$RUNNER_TEMP"
               curl -fsSL -o ort-notices.tgz "$ORT_NOTICES_URL"
               if command -v sha256sum > /dev/null; then echo "$ORT_NOTICES_SHA256  ort-notices.tgz" | sha256sum -c -; else echo "$ORT_NOTICES_SHA256  ort-notices.tgz" | shasum -a 256 -c -; fi
-              tar -xzf ort-notices.tgz
+              # Only the two text files: Windows can't create the archive's library symlinks.
+              tar -xzf ort-notices.tgz "$ORT_NOTICES/LICENSE" "$ORT_NOTICES/ThirdPartyNotices.txt"
             )
             ORT_DIR="$RUNNER_TEMP/$ORT_NOTICES"
           fi
