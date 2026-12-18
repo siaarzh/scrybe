@@ -445,6 +445,13 @@ jobs:
             runner: ubuntu-latest
             container: ubuntu:22.04
             platform: linux-x64
+          # The launcher's oldest supported Node, with one search through it.
+          - os: ubuntu-22.04-container-node18
+            runner: ubuntu-latest
+            container: ubuntu:22.04
+            platform: linux-x64
+            node: 18
+            search: true
           - os: ubuntu-22.04-arm-container
             runner: ubuntu-24.04-arm
             container: ubuntu:22.04
@@ -466,9 +473,15 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Prepare the Ubuntu 22.04 container
+        if: matrix.search
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git
+
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node || 22 }}
 
       - uses: actions/download-artifact@v7
         with:
@@ -500,3 +513,79 @@ jobs:
           CODE=$?
           set -e
           [ "$CODE" = 1 ] || { echo "a failing command exited $CODE through the launcher, expected 1"; exit 1; }
+
+      - name: Search through the launcher
+        if: matrix.search
+        working-directory: ${{ runner.temp }}/try
+        run: |
+          node --version
+          export SCRYBE_DATA_DIR="$RUNNER_TEMP/npm-data" SCRYBE_NO_AUTO_DAEMON=1
+          R="$RUNNER_TEMP/search-repo"
+          mkdir -p "$R/src"
+          printf 'export function parseArgs(argv: string[]): Record<string, string> {\n  const out: Record<string, string> = {};\n  for (const a of argv) { const [k, v] = a.split("="); out[k] = v; }\n  return out;\n}\n' > "$R/src/args.ts"
+          git -C "$R" init -q
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
+          npx --no-install scrybe source add -P npm-check -S primary --type code --root "$R"
+          OUT="$(npx --no-install scrybe search code -P npm-check --top-k 2 "parse command line arguments")"
+          echo "$OUT"
+          echo "$OUT" | grep -q "args.ts" || { echo "search did not find args.ts"; exit 1; }
+
+  windows-upgrade:
+    # Upgrades a global 0.56 install to the packed 1.0 while 0.56's server runs, and again after stopping it first.
+    needs: npm-packages
+    if: ${{ !cancelled() && needs.npm-packages.result == 'success' }}
+    strategy:
+      matrix:
+        stop_first: [false, true]
+      fail-fast: false
+    runs-on: windows-latest
+    # Only the stop-first order has to work; the other is measured.
+    continue-on-error: ${{ !matrix.stop_first }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/tarballs
+
+      - name: "Upgrade from 0.56 with its server running, stop first: ${{ matrix.stop_first }}"
+        working-directory: ${{ runner.temp }}
+        run: |
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          export SCRYBE_DATA_DIR="$T/upgrade-data" SCRYBE_DAEMON_PORT=47931
+          mkdir -p "$SCRYBE_DATA_DIR"
+          ROOT="$(ls "$T"/tarballs/scrybe-cli-[0-9]*.tgz)"
+          NATIVE="$(ls "$T"/tarballs/scrybe-cli-win32-x64-*.tgz)"
+          WANT="$(basename "$ROOT" .tgz)"; WANT="${WANT#scrybe-cli-}"
+          npm install -g --no-audit --no-fund scrybe-cli@0.56.0
+          echo "before: $(scrybe --version)"
+          scrybe daemon start > "$T/daemon.log" 2>&1 &
+          UP=no
+          for i in $(seq 60); do curl -fsS "http://127.0.0.1:$SCRYBE_DAEMON_PORT/health" > /dev/null 2>&1 && { UP=yes; break; }; sleep 2; done
+          echo "0.56 server answering: $UP"
+          [ "$UP" = yes ] || { cat "$T/daemon.log"; exit 1; }
+          STOPPED_FIRST="not asked"
+          if [ "${{ matrix.stop_first }}" = true ]; then
+            scrybe daemon stop; STOPPED_FIRST="exit $?"
+          fi
+          set +e
+          npm install -g --no-audit --no-fund "$NATIVE" "$ROOT" > "$T/install.log" 2>&1
+          INSTALL=$?
+          cat "$T/install.log"
+          BUSY="$(grep -o -E 'EBUSY|EPERM|EACCES' "$T/install.log" | sort -u | tr '\n' ' ')"
+          GOT="$(scrybe --version 2>&1 | tr -d '\r' | tail -1)"
+          scrybe daemon stop; STOP=$?
+          set -e
+          VERDICT="stop first: ${{ matrix.stop_first }} ($STOPPED_FIRST) | npm install -g exit $INSTALL${BUSY:+, said $BUSY}| scrybe --version: $GOT (want $WANT) | daemon stop after: exit $STOP"
+          if [ "$INSTALL" = 0 ] && [ "$GOT" = "$WANT" ]; then VERDICT="UPGRADED: $VERDICT"; else VERDICT="NOT UPGRADED: $VERDICT"; fi
+          echo "$VERDICT"
+          echo "**windows-upgrade:** $VERDICT" >> "$GITHUB_STEP_SUMMARY"
+          case "$VERDICT" in UPGRADED*) ;; *) exit 1 ;; esac
