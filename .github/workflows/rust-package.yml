@@ -8,7 +8,7 @@ name: Rust package
 
 on:
   push:
-    branches: ["rust/rewrite"]
+    branches: ["rust/rewrite", "master"]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -68,9 +68,13 @@ jobs:
           - os: macos-latest
             name: macos-arm64
             target: aarch64-apple-darwin
-          - os: macos-15-intel
+          # Cross-built on Apple silicon, an hour or more faster than the Intel runner; run there under Rosetta 2.
+          - os: macos-latest
             name: macos-x64
             target: x86_64-apple-darwin
+            cross: true
+            # What the native Intel build had: rustc's default for this target.
+            macos_min: "10.12"
             features: scrybe-rs/ort-dynamic
             # Microsoft's last Intel Mac build.
             ort: onnxruntime-osx-x86_64-1.23.2
@@ -119,6 +123,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          if [ -n "${{ matrix.cross }}" ]; then rustup target add ${{ matrix.target }}; fi
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux' && matrix.container == ''
@@ -143,7 +148,10 @@ jobs:
             rust-${{ matrix.name }}-
 
       - name: Build release binaries
-        run: cargo build --locked --release --workspace --bins ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+        run: |
+          cargo build --locked --release --workspace --bins ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.cross && format('--target {0}', matrix.target) || '' }}
+          # The steps below read target/release.
+          if [ -n "${{ matrix.cross }}" ]; then cp "target/${{ matrix.target }}/release/scrybe-rs" "target/${{ matrix.target }}/release/scrybe-relay" target/release/; fi
 
       - name: Fetch the official onnxruntime library
         if: matrix.ort != ''
@@ -192,7 +200,7 @@ jobs:
             ls -l dist/*.tar.gz dist/*.zip 2>/dev/null || true
             case "$RUNNER_OS" in
               Linux) ldd "dist/$PKG/scrybe-rs"; echo "newest glibc symbol: $(objdump -T "dist/$PKG/scrybe-rs" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)" ;;
-              macOS) otool -L "dist/$PKG/scrybe-rs"; echo "minimum macOS: $(otool -l "dist/$PKG/scrybe-rs" | grep -A3 LC_BUILD_VERSION | grep minos || true)"; file "dist/$PKG/scrybe-rs" ;;
+              macOS) otool -L "dist/$PKG/scrybe-rs"; echo "minimum macOS: $(otool -l "dist/$PKG/scrybe-rs" | grep -E -A4 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | grep -E -m1 '^ *(minos|version) ' | awk '{print $2}')"; file "dist/$PKG/scrybe-rs"; lipo -info "dist/$PKG/scrybe-rs" ;;
               Windows) ldd "dist/$PKG/scrybe-rs.exe" || true ;;
             esac
             echo '```'
@@ -206,6 +214,27 @@ jobs:
             echo "$b needs glibc $NEWEST (floor $GLIBC_FLOOR)"
             [ "$(printf '%s\n%s\n' "$NEWEST" "$GLIBC_FLOOR" | sort -V | tail -1)" = "$GLIBC_FLOOR" ] || { echo "$b needs a newer glibc than $GLIBC_FLOOR"; exit 1; }
           done
+
+      - name: Check the cross-built Mac binaries
+        if: matrix.cross && runner.os == 'macOS'
+        run: |
+          for b in scrybe-rs scrybe-relay libonnxruntime.dylib; do
+            ARCHS="$(lipo -archs "dist/$PKG/$b")"
+            echo "$b: $ARCHS"
+            [ "$ARCHS" = x86_64 ] || { echo "$b is not x86_64 only"; exit 1; }
+          done
+          for b in scrybe-rs scrybe-relay; do
+            MIN="$(otool -l "dist/$PKG/$b" | grep -E -A4 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | grep -E -m1 '^ *(minos|version) ' | awk '{print $2}')"
+            echo "$b minimum macOS: $MIN (want ${{ matrix.macos_min }})"
+            [ "$MIN" = "${{ matrix.macos_min }}" ] || { echo "$b minimum macOS changed"; exit 1; }
+          done
+
+      - name: Rosetta 2, to run the x86_64 build here
+        if: matrix.cross && runner.os == 'macOS'
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2> /dev/null; then sudo softwareupdate --install-rosetta --agree-to-license; fi
+          arch -x86_64 /usr/bin/true
+          arch -x86_64 "target/release/scrybe-relay" --version
 
       - name: Unpack into an empty folder
         run: |
@@ -266,6 +295,7 @@ jobs:
             macOS) CPU="$(sysctl -n machdep.cpu.brand_string)" ;;
             Windows) CPU="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1).Name')" ;;
           esac
+          [ -n "${{ matrix.cross }}" ] && CPU="$CPU, x86_64 build under Rosetta 2"
           echo "CPU: $CPU"
           echo "$CPU" | tr -d '\r' > "$T/vectors/cpu.txt"
           cp "$T/vectors/cpu.txt" "$T/cpu.txt"
@@ -291,14 +321,14 @@ jobs:
         with:
           name: jina-${{ matrix.name }}
           path: ${{ runner.temp }}/jina
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
         with:
           name: vectors-${{ matrix.name }}
           path: ${{ runner.temp }}/vectors
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
 
       - name: Contract suite against the unpacked copy
@@ -317,7 +347,7 @@ jobs:
           path: |
             rust/dist/*.tar.gz
             rust/dist/*.zip
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
 
   linux-contract:
@@ -445,7 +475,7 @@ jobs:
         with:
           name: npm-tarballs
           path: npm-tarballs/*.tgz
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
 
   npm-install:
