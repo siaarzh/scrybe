@@ -1,9 +1,9 @@
 [package]
 name = "scrybe-rs"
-version = "0.0.1"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.92"
-description = "Unfinished Rust port of scrybe."
+description = "Code memory for AI agents: local semantic code search over the command line and MCP."
 publish = false
 
 [[bin]]
