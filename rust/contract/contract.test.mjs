@@ -4051,33 +4051,21 @@ describe("reranking when it can't run", () => {
   });
 });
 
-describe("reranking with the local cross-encoder", () => {
-  // Needs the model folder's parent cache, so it runs only when SCRYBE_CONTRACT_RERANK_CACHE points at one.
-  const cache = process.env.SCRYBE_CONTRACT_RERANK_CACHE;
-  let gl, w, c;
-  before(async () => {
-    if (!cache) return;
-    gl = await fakeGitlab();
-    seedGitlab(gl);
-    w = await makeWorld({ extraSources: [ticketSource(gl)], serverEnv: { CONTRACT_GITLAB_TOKEN: GITLAB_TOKEN, SCRYBE_RERANK: "true", SCRYBE_RERANK_PROVIDER: "local", SCRYBE_MODEL_CACHE_DIR: cache } });
-    await w.index("--full");
-    const r = await indexIssues(w, "--full");
-    assert.equal(r.status, 0, r.stderr + r.stdout);
-    c = w.client();
-    await c.hello();
-  });
-  after(async () => { if (cache) { await w.stop(); gl.close(); } });
-
-  for (const [tool, args] of [["search_code", { query: "widen the widget", top_k: 3 }], ["search_knowledge", { query: "Pagination check", top_k: 5, source_id: "issues" }]]) {
-    test(`${tool} reranks locally`, async (t) => {
-      if (!cache) return t.skip("set SCRYBE_CONTRACT_RERANK_CACHE to a model cache holding the cross-encoder");
-      const { value, isError, text } = await c.call(tool, { project_id: "demo", ...args });
+describe("the removed local reranker", () => {
+  test("SCRYBE_RERANK_PROVIDER=local warns once and searches without reranking", async () => {
+    const w = await makeWorld({ serverEnv: { SCRYBE_RERANK: "true", SCRYBE_RERANK_PROVIDER: "local" } });
+    try {
+      await w.index("--full");
+      const c = w.client();
+      await c.hello();
+      const { value, isError, text } = await c.call("search_code", { project_id: "demo", query: "frobnicateWidget", top_k: 2 });
       assert.equal(isError, false, text);
-      assert.equal(value.length, args.top_k);
-      for (let i = 1; i < value.length; i++) assert.ok(value[i - 1].score >= value[i].score);
-      console.log(`RERANK-LOCAL-DUMP ${JSON.stringify({ tool, out: value.map((h) => [h.item_path, Number(h.score.toFixed(3))]) })}`);
-    });
-  }
+      assert.equal(value.length, 2);
+      const listed = await w.cli("project", "list");
+      assert.match(listed.stderr, /^\[scrybe\] SCRYBE_RERANK_PROVIDER=local is no longer supported: the built-in local reranker was removed in 1\.0\. .* Reranking is DISABLED\.\n$/);
+      assert.equal(listed.status, 0);
+    } finally { await w.stop(); }
+  });
 });
 
 /** One request, its body sent in the pieces given, as chunks unless the headers name a length. */
