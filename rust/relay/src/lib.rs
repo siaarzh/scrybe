@@ -303,6 +303,8 @@ struct Relay<W: Write + Send> {
     state: Mutex<State>,
     start_gate: Mutex<Option<Instant>>,
     starter_running: Arc<AtomicBool>,
+    /// What the last start command printed before it exited with a failure; cleared when a start succeeds.
+    start_failure: Arc<Mutex<Option<String>>>,
     resolved: AtomicBool,
 }
 
@@ -336,6 +338,23 @@ fn error_result(message: &str) -> String {
     text_result(&format!(r#"{{"error":{}}}"#, json::quote(message)), true)
 }
 
+/// The most a failed start's output is kept to.
+const START_OUTPUT_CAP: usize = 2000;
+
+/// A failed start's output as one line: its non-empty lines, without the `[scrybe]` prefix.
+fn start_failure_text(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text.lines().map(|l| l.trim().trim_start_matches("[scrybe]").trim()).filter(|l| !l.is_empty()).collect();
+    let joined = lines.join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    Some(match joined.char_indices().nth(START_OUTPUT_CAP) {
+        Some((i, _)) => format!("{}…", &joined[..i]),
+        None => joined,
+    })
+}
+
 /// What `tools/call` returns for a good /mcp/rpc body. A background job answers with its id at once.
 fn result_from_rpc(body: &str) -> Result<String, String> {
     if let Some(err) = json::get(body, "error").filter(|e| *e != "null") {
@@ -349,8 +368,15 @@ fn result_from_rpc(body: &str) -> Result<String, String> {
     })
 }
 
-fn offline_tools(config_present: bool) -> String {
-    let (status, init) = if config_present {
+fn offline_tools(config_present: bool, start_failure: Option<&str>) -> String {
+    let failed;
+    let (status, init) = if let Some(why) = start_failure {
+        failed = (
+            format!("Return a quick scrybe status snapshot. The scrybe server could not start: {why}"),
+            format!("Attempt to start the scrybe daemon and guide reconnection. The scrybe server could not start: {why}"),
+        );
+        (failed.0.as_str(), failed.1.as_str())
+    } else if config_present {
         (
             "Return a quick scrybe status snapshot. The daemon is currently unavailable. To restore full tool access, run `scrybe daemon start` and reconnect.",
             "Attempt to start the scrybe daemon and guide reconnection. Scrybe is configured but the daemon is not running.",
@@ -386,28 +412,33 @@ impl<W: Write + Send> Relay<W> {
         self.write_line(&format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{}}}}}"#, json::quote(message)));
     }
 
-    fn set_mode(&self, new: Mode) {
-        let notify = {
+    /// Returns the mode it replaced.
+    fn set_mode(&self, new: Mode) -> Mode {
+        let prev = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev = st.mode;
             st.mode = new;
             if new.not_serving() && !prev.not_serving() {
                 st.poll_until = Some(Instant::now() + self.poll_for);
             }
-            prev != Mode::Unknown && prev != new
+            prev
         };
-        if notify {
+        if prev != Mode::Unknown && prev != new {
             self.list_changed();
         }
+        prev
     }
 
     /// Goes offline, saying why on standard error the first time, where the client keeps its server log.
     fn degrade(&self, why: &str) {
-        let entering = !self.state.lock().unwrap_or_else(|e| e.into_inner()).mode.not_serving();
-        if entering {
+        // Two calls failing at once still say it once.
+        if !self.set_mode(Mode::Degraded).not_serving() {
             let _ = writeln!(std::io::stderr(), "[scrybe] server unavailable: {why}; only the offline tools are listed until it answers");
         }
-        self.set_mode(Mode::Degraded);
+    }
+
+    fn start_failure(&self) -> Option<String> {
+        self.start_failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn list_changed(&self) {
@@ -421,7 +452,7 @@ impl<W: Write + Send> Relay<W> {
         let Some((program, args)) = self.start_cmd.split_first() else { return };
         *last_start = Some(Instant::now());
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -438,8 +469,26 @@ impl<W: Write + Send> Relay<W> {
         if let Ok(mut child) = cmd.spawn() {
             let running = self.starter_running.clone();
             running.store(true, Ordering::SeqCst);
+            let failure = self.start_failure.clone();
+            let output = Arc::new(Mutex::new(Vec::new()));
+            // Read on its own thread: a server the command leaves running may hold the pipe open.
+            if let Some(mut stderr) = child.stderr.take() {
+                let output = output.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = stderr.read(&mut buf) {
+                        let mut kept = output.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = (START_OUTPUT_CAP * 4).saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                });
+            }
             std::thread::spawn(move || {
-                let _ = child.wait();
+                let ok = child.wait().is_ok_and(|s| s.success());
+                // Lets the reader catch the last of what the command printed.
+                std::thread::sleep(Duration::from_millis(100));
+                let text = start_failure_text(&output.lock().unwrap_or_else(|e| e.into_inner()));
+                *failure.lock().unwrap_or_else(|e| e.into_inner()) = if ok { None } else { text };
                 running.store(false, Ordering::SeqCst);
             });
         }
@@ -501,7 +550,9 @@ impl<W: Write + Send> Relay<W> {
             let _ = writeln!(std::io::stderr(), "[scrybe] daemon version {} differs from shim {} ({how}) — {advice}", m.version, self.version);
         }
         match skew {
-            Skew::PreUpgrade => self.set_mode(Mode::PreUpgrade),
+            Skew::PreUpgrade => {
+                self.set_mode(Mode::PreUpgrade);
+            }
             Skew::None | Skew::Other => self.serve_tools(&m.tools),
         }
     }
@@ -535,6 +586,7 @@ impl<W: Write + Send> Relay<W> {
 
     /// Records a served tool list and tells the client if a restarted server changed it.
     fn serve_tools(&self, tools: &str) {
+        *self.start_failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let changed = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let changed = st.mode == Mode::Serving && st.tools.as_deref().is_some_and(|t| t != tools);
@@ -568,19 +620,21 @@ impl<W: Write + Send> Relay<W> {
         let port = answering.or_else(|| self.ensure(first.unwrap_or(Duration::ZERO), may_start));
         let config_present = config_present();
         let Some(m) = port.and_then(|p| self.manifest(p)) else {
-            let why = match port {
-                Some(p) => format!("the server on port {p} sent no tool list"),
-                None => match pidfile_port() {
+            let failure = self.start_failure();
+            let why = match (port, &failure) {
+                (Some(p), _) => format!("the server on port {p} sent no tool list"),
+                (None, Some(f)) => format!("the server could not start: {f}"),
+                (None, None) => match pidfile_port() {
                     Some(p) => format!("the server on port {p} didn't answer its health check in time"),
                     None => "no server is running".to_string(),
                 },
             };
             self.degrade(&why);
-            return offline_tools(config_present);
+            return offline_tools(config_present, failure.as_deref());
         };
         self.learn(&m);
         match skew(&m.version, self.version) {
-            Skew::PreUpgrade => offline_tools(config_present),
+            Skew::PreUpgrade => offline_tools(config_present, None),
             Skew::None | Skew::Other => format!(r#"{{"tools":{}}}"#, m.tools),
         }
     }
@@ -634,6 +688,9 @@ impl<W: Write + Send> Relay<W> {
                 Err(RpcFail::Unreachable(message)) => failure = message,
             }
         }
+        if let Some(f) = self.start_failure() {
+            failure = format!("the server could not start: {f}");
+        }
         self.degrade(&failure);
         self.offline_answer(json::bare(name_raw).unwrap_or(""), &failure)
     }
@@ -647,22 +704,34 @@ impl<W: Write + Send> Relay<W> {
     }
 
     fn offline_answer(&self, name: &str, failure: &str) -> String {
-        let port = pidfile_port().map_or("null".to_string(), |p| p.to_string());
+        let start_failure = self.start_failure().map(|f| format!("The scrybe server could not start: {f}"));
         match name {
-            "status" => text_result(&format!(r#"{{"version":{},"daemon_running":false,"daemon_pid":null,"daemon_port":{port},"daemon_version":null,"note":"Answered by the relay: the scrybe server isn't reachable."}}"#, json::quote(VERSION)), false),
-            "doctor" => error_result("The scrybe server isn't reachable and the relay can't run the health check itself. Run: scrybe doctor"),
+            "status" => {
+                let port = pidfile_port().map_or("null".to_string(), |p| p.to_string());
+                let note = start_failure.as_ref().map_or("Answered by the relay: the scrybe server isn't reachable.".to_string(), |f| format!("Answered by the relay. {f}"));
+                text_result(&format!(r#"{{"version":{},"daemon_running":false,"daemon_pid":null,"daemon_port":{port},"daemon_version":null,"note":{}}}"#, json::quote(VERSION), json::quote(&note)), false)
+            }
+            "doctor" => error_result(&match &start_failure {
+                Some(f) => format!("{f} The relay can't run the health check itself. Run: scrybe doctor"),
+                None => "The scrybe server isn't reachable and the relay can't run the health check itself. Run: scrybe doctor".to_string(),
+            }),
             "init" => {
                 let (ok, status, message) = if self.ensure(INIT_START_BUDGET, self.auto_start).is_some() {
-                    (true, "daemon_started", INIT_STARTED)
+                    (true, "daemon_started", INIT_STARTED.to_string())
+                } else if let Some(f) = self.start_failure().map(|f| format!("The scrybe server could not start: {f}")) {
+                    (false, "daemon_unavailable", f)
                 } else if !config_present() {
-                    (false, "config_missing", INIT_NO_CONFIG)
+                    (false, "config_missing", INIT_NO_CONFIG.to_string())
                 } else {
-                    (false, "daemon_unavailable", INIT_NO_SERVER)
+                    (false, "daemon_unavailable", INIT_NO_SERVER.to_string())
                 };
                 // Guidance, not a failed call: today's answers all three as a plain result.
-                text_result(&format!(r#"{{"ok":{ok},"status":{},"message":{}}}"#, json::quote(status), json::quote(message)), false)
+                text_result(&format!(r#"{{"ok":{ok},"status":{},"message":{}}}"#, json::quote(status), json::quote(&message)), false)
             }
-            _ => error_result(&format!("The scrybe server isn't reachable ({failure}). Run: scrybe daemon start")),
+            _ => error_result(&match start_failure {
+                Some(f) => f,
+                None => format!("The scrybe server isn't reachable ({failure}). Run: scrybe daemon start"),
+            }),
         }
     }
 
@@ -829,6 +898,7 @@ pub fn run(start_cmd: Vec<String>) -> ! {
         state: Mutex::new(State::new()),
         start_gate: Mutex::new(None),
         starter_running: Arc::new(AtomicBool::new(false)),
+        start_failure: Arc::new(Mutex::new(None)),
         resolved: AtomicBool::new(false),
     });
     let poll = wait_from(std::env::var("SCRYBE_MCP_LISTCHANGED_POLL_INTERVAL_MS").ok(), POLL_EVERY_MS);
@@ -1026,6 +1096,44 @@ mod tests {
         assert_eq!((r.refusal("gc"), r.state.lock().unwrap().mode), (None, Mode::Serving));
     }
 
+    #[test]
+    fn a_failed_starts_output_becomes_one_line() {
+        assert_eq!(start_failure_text(b"[scrybe] This data dir is old.\n\n[scrybe] Run: x\r\n").as_deref(), Some("This data dir is old. Run: x"));
+        assert_eq!(start_failure_text(b" \n[scrybe]\n"), None);
+        let long = start_failure_text("é".repeat(START_OUTPUT_CAP + 5).as_bytes()).unwrap();
+        assert_eq!(long.chars().count(), START_OUTPUT_CAP + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_fails_says_why_in_the_offline_tools() {
+        let mut r = Arc::try_unwrap(test_relay()).ok().unwrap();
+        r.auto_start = true;
+        r.start_cmd = ["sh", "-c", "echo '[scrybe] This data dir must be upgraded first.' >&2; exit 1"].map(String::from).to_vec();
+        let started = |r: &Relay<Vec<u8>>| {
+            r.start_server(&mut None);
+            let t = Instant::now();
+            while r.starter_running.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        started(&r);
+        let why = "This data dir must be upgraded first.";
+        assert_eq!(r.start_failure().as_deref(), Some(why));
+        assert!(offline_tools(false, r.start_failure().as_deref()).contains(&format!("The scrybe server could not start: {why}")));
+        assert!(!offline_tools(false, r.start_failure().as_deref()).contains("scrybe init"));
+        assert!(r.offline_answer("search_code", "scrybe server is not running").contains(&format!(r#"\"error\": \"The scrybe server could not start: {why}\""#)));
+        assert!(r.offline_answer("doctor", "").contains(why));
+        // A start that works, or a server that answers, clears it.
+        r.start_cmd = ["sh", "-c", "exit 0"].map(String::from).to_vec();
+        started(&r);
+        assert_eq!(r.start_failure(), None);
+        assert!(r.offline_answer("search_code", "x").contains("Run: scrybe daemon start"));
+        *r.start_failure.lock().unwrap() = Some("old".into());
+        r.serve_tools("[1]");
+        assert_eq!(r.start_failure(), None);
+    }
+
     fn test_relay() -> Arc<Relay<Vec<u8>>> {
         Arc::new(Relay {
             out: Mutex::new(Vec::new()),
@@ -1039,6 +1147,7 @@ mod tests {
             state: Mutex::new(State::new()),
             start_gate: Mutex::new(None),
             starter_running: Arc::new(AtomicBool::new(false)),
+            start_failure: Arc::new(Mutex::new(None)),
             resolved: AtomicBool::new(false),
         })
     }
