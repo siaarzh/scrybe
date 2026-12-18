@@ -158,9 +158,13 @@ jobs:
         run: |
           ORT_DIR="$RUNNER_TEMP/${{ matrix.ort }}"
           if [ -z "${{ matrix.ort }}" ]; then
-            curl -fsSL -o "$RUNNER_TEMP/ort-notices.tgz" "$ORT_NOTICES_URL"
-            if command -v sha256sum > /dev/null; then echo "$ORT_NOTICES_SHA256  $RUNNER_TEMP/ort-notices.tgz" | sha256sum -c -; else echo "$ORT_NOTICES_SHA256  $RUNNER_TEMP/ort-notices.tgz" | shasum -a 256 -c -; fi
-            tar -xzf "$RUNNER_TEMP/ort-notices.tgz" -C "$RUNNER_TEMP"
+            # Relative names: GNU tar on Windows reads "D:" in a path as a remote host.
+            (
+              cd "$RUNNER_TEMP"
+              curl -fsSL -o ort-notices.tgz "$ORT_NOTICES_URL"
+              if command -v sha256sum > /dev/null; then echo "$ORT_NOTICES_SHA256  ort-notices.tgz" | sha256sum -c -; else echo "$ORT_NOTICES_SHA256  ort-notices.tgz" | shasum -a 256 -c -; fi
+              tar -xzf ort-notices.tgz
+            )
             ORT_DIR="$RUNNER_TEMP/$ORT_NOTICES"
           fi
           [ "$RUNNER_OS" = "Windows" ] && ORT_DIR="$(cygpath -m "$ORT_DIR")"
