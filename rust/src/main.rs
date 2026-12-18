@@ -1,4 +1,4 @@
-//! scrybe-rs: an unfinished Rust port of scrybe. Search over existing scrybe data.
+//! scrybe-rs: the scrybe command line, its shared server, and the MCP relay a client starts.
 mod autogc;
 mod autostart;
 mod vecindex;
@@ -256,8 +256,10 @@ fn fail(e: tools::ToolError) -> ! {
 fn main() -> anyhow::Result<()> {
     config::load_env_file();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let mcp = args.first().is_some_and(|a| a == "mcp");
-    if mcp && !args.iter().any(|a| a == "--legacy-in-process") {
+    if args.first().is_some_and(|a| a == "mcp") {
+        if args.iter().any(|a| a == "--legacy-in-process") {
+            eprintln!("[scrybe] --legacy-in-process was removed in 1.0 and is ignored: `scrybe mcp` always uses the shared server.");
+        }
         let exe = std::env::current_exe().map_or_else(|_| "scrybe".to_string(), |p| p.to_string_lossy().into_owned());
         scrybe_relay::run(vec![exe, "daemon".into(), "up".into()]);
     }
@@ -267,10 +269,8 @@ fn main() -> anyhow::Result<()> {
         eprintln!("scrybe error: Error: {message}");
         std::process::exit(1);
     }
-    if !mcp {
-        ops::warn_version_skew(args.iter().any(|a| a == "--json"));
-    }
-    let cli = if mcp { None } else { Some(parse(&args)) };
+    ops::warn_version_skew(args.iter().any(|a| a == "--json"));
+    let cli = parse(&args);
     // Deep ASTs recurse: chunking runs on blocking threads with room for them.
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(64 << 20).enable_all().build()?;
     // The command future is big and Windows gives the main thread 1 MB, so it runs boxed on a thread with room.
@@ -326,24 +326,19 @@ pub(crate) fn leave_on_signal() {
     });
 }
 
-async fn run(cli: Option<Cli>) -> anyhow::Result<()> {
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // Before anything writes state, so the TypeScript build reads a fresh dir as current.
     if schema::ensure_starter(&config::data_dir()) {
         starter::ensure_config(&config::data_dir());
         // Today's start-up migrations leave the tag database in place on a fresh dir.
         let _ = branches::open_rw(&config::data_dir().join("branch-tags.db"));
     }
-    let exempt = matches!(&cli, Some(Cli { command: Some(Command::Doctor(..) | Command::Uninstall(..) | Command::Completion { .. } | Command::DebugTokens { .. }), .. }));
+    let exempt = matches!(&cli, Cli { command: Some(Command::Doctor(..) | Command::Uninstall(..) | Command::Completion { .. } | Command::DebugTokens { .. }), .. });
     if !exempt && schema::too_old(&config::data_dir()) {
         eprintln!("{}", schema::TOO_OLD);
         std::process::exit(1);
     }
     let store = Store::new(config::Settings::from_env());
-    let Some(cli) = cli else {
-        eprintln!("[scrybe] in-process MCP mode is deprecated, will be removed in v0.34.0. See `scrybe daemon install`.");
-        leave_on_signal();
-        return mcp::serve(&store).await;
-    };
     // A server, and an index run that follows one, see to signals themselves.
     if !matches!(cli.command, Some(Command::Serve | Command::Daemon { .. } | Command::Index(_))) {
         leave_on_signal();

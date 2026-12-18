@@ -4777,41 +4777,6 @@ const changeConfig = (w, change) => {
   change(cfg);
   writeFileSync(file, JSON.stringify(cfg));
 };
-/** The tools over stdio in one process of their own, where a failure keeps its type and details. */
-const stdioTools = (w, extra = {}) => {
-  const p = spawn(CLI[0], [...CLI.slice(1), "mcp", "--legacy-in-process"], { env: { ...w.env, SCRYBE_NO_AUTO_DAEMON: "1", ...extra }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  const waiting = new Map();
-  let buf = "", next = 0;
-  p.stdout.on("data", (d) => {
-    buf += d;
-    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-      const line = buf.slice(0, i);
-      buf = buf.slice(i + 1);
-      let m;
-      try { m = JSON.parse(line); } catch { continue; }
-      waiting.get(m.id)?.(m);
-    }
-  });
-  const send = (m) => p.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
-  const rpc = (method, params) => new Promise((resolve, reject) => {
-    const id = ++next;
-    const timer = setTimeout(() => reject(new Error(`no answer to ${method}`)), 60_000);
-    waiting.set(id, (m) => { clearTimeout(timer); resolve(m); });
-    send({ id, method, params });
-  });
-  const ready = rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "contract", version: "1" } }).then(() => send({ method: "notifications/initialized" }));
-  return {
-    async call(name, args) {
-      await ready;
-      return JSON.parse((await rpc("tools/call", { name, arguments: { project_id: "demo", query: "widget", ...args } })).result.content[0].text);
-    },
-    stop: () => p.kill("SIGKILL"),
-  };
-};
-const onStdio = async (w, name, args) => {
-  const tools = stdioTools(w);
-  try { return await tools.call(name, args); } finally { tools.stop(); }
-};
 /** Empties the newest manifest of a table, whose file names may count up or down. */
 const emptyManifests = (w, table) => {
   const dir = join(w.data, "lancedb", `${table}.lance`, "_versions");
@@ -4835,12 +4800,10 @@ describe("a table that can't be read", () => {
     await c.hello();
     return c.call(tool, { project_id: "demo", query: "widget", ...extra });
   };
-  const faultOf = (value, text, reason) => {
-    assert.equal(value.error_type, "table_corrupt", JSON.stringify(value).slice(0, 300));
-    assert.equal(value.error, `Source 'demo/primary' ${text}. Run: scrybe index -P demo -S primary --full`);
-    const { project_id, source_id, reasons, ...details } = value.details;
-    assert.deepEqual([project_id, source_id, reasons], ["demo", "primary", [reason]]);
-    return details;
+  const shellFault = async (args, text) => {
+    const shell = await w.cli("search", ...args, "widget");
+    assert.equal(shell.status, 1, shell.stdout);
+    assert.ok((shell.stderr + shell.stdout).includes(`Source 'demo/primary' ${text}. Run: scrybe index -P demo -S primary --full`), shell.stderr + shell.stdout);
   };
   const withDim = async (dim, f) => {
     changeConfig(w, (c) => { c.embedding_presets.fake.dim = dim; });
@@ -4848,8 +4811,7 @@ describe("a table that can't be read", () => {
   };
 
   test("a search with other vector sizes configured names both", () => withDim(16, async () => {
-    const value = await onStdio(w, "search_code", {});
-    assert.deepEqual(faultOf(value, "has a dimensions mismatch (indexed at 8, embedder is now 16)", "dimensions_mismatch"), { expected_dimensions: 16, actual_dimensions: 8 });
+    await shellFault(["code", "-P", "demo"], "has a dimensions mismatch (indexed at 8, embedder is now 16)");
   }));
 
   test("a gc that leaves one behind is announced", async () => {
@@ -4870,22 +4832,19 @@ describe("a table that can't be read", () => {
     const kept = files.map((f) => [f, readFileSync(join(dir, f))]);
     for (const f of files) rmSync(join(dir, f));
     const before = w.logged("health.corrupt").length;
-    const value = await onStdio(w, "search_code", {});
-    const details = faultOf(value, "has a corrupt index (manifest references 1 missing data file)", "manifest_missing_data");
-    assert.equal(details.missing_files.length, 1);
-    assert.ok(files.includes(details.missing_files[0].replace(/^data\//, "")), JSON.stringify(details));
-    const all = await onStdio(w, "search_knowledge", {});
-    assert.equal(all.error_type, "table_corrupt", "every source of the project is looked at");
-    assert.ok(Array.isArray(await onStdio(w, "search_knowledge", { source_id: "issues" })));
-    const shell = await w.cli("search", "code", "-P", "demo", "widget");
-    assert.equal(shell.status, 1);
-    assert.match(shell.stderr + shell.stdout, /Source 'demo\/primary' has a corrupt index \(manifest references 1 missing data file\)\. Run: scrybe index -P demo -S primary --full/);
+    await shellFault(["code", "-P", "demo"], "has a corrupt index (manifest references 1 missing data file)");
+    // Every source of the project is looked at, unless one is named.
+    await shellFault(["knowledge", "-P", "demo"], "has a corrupt index (manifest references 1 missing data file)");
+    const issues = await w.cli("search", "knowledge", "-P", "demo", "-S", "issues", "widget");
+    assert.equal(issues.status, 0, issues.stderr);
 
     const masked = await onServer();
     assert.deepEqual([masked.isError, masked.value], [true, { error: "internal error" }]);
     const events = await until(() => { const e = w.logged("health.corrupt").slice(before); return e.length > 0 && e; }, 15_000, "the announcement");
     assert.deepEqual(events.map((e) => [e.level, e.projectId, e.sourceId, e.detail.tableName, e.detail.reasons]), [["warn", "demo", "primary", tableOf(w), ["manifest_missing_data"]]]);
-    assert.deepEqual(events[0].detail.details, details);
+    const details = events[0].detail.details;
+    assert.equal(details.missing_files.length, 1);
+    assert.ok(files.includes(details.missing_files[0].replace(/^data\//, "")), JSON.stringify(details));
     for (const [f, bytes] of kept) writeFileSync(join(dir, f), bytes);
     assert.equal((await onServer()).isError, true, "the answer is kept");
     await w.killServer();
@@ -4898,20 +4857,23 @@ describe("a table that can't be read", () => {
     const restore = () => { for (const [f, bytes] of kept) writeFileSync(join(dir, f), bytes); };
     const isList = (value, when) => assert.ok(Array.isArray(value), `${when}: ${JSON.stringify(value).slice(0, 400)}`);
     for (const [ttl, answers] of [["600000", true], ["1x", false]]) {
-      const tools = stdioTools(w, { SCRYBE_HEALTH_TTL_MS: ttl });
+      const server = await ownServer(w, { SCRYBE_HEALTH_TTL_MS: ttl });
       try {
-        isList(await tools.call("search_code", {}), `ttl ${ttl}, first search`);
+        const c = w.client({ extraEnv: { SCRYBE_NO_AUTO_DAEMON: "1" } });
+        await c.hello();
+        const search = async () => (await c.call("search_code", { project_id: "demo", query: "widget" }));
+        isList((await search()).value, `ttl ${ttl}, first search`);
         emptyManifests(w, tableOf(w));
         await sleep(50);
-        const value = await tools.call("search_code", {});
-        if (answers) isList(value, `ttl ${ttl}, manifests emptied`);
-        else assert.deepEqual(faultOf(value, "has an unreadable index", "schema_unreadable"), { error_message: "zero-byte manifest" });
+        const r = await search();
+        if (answers) isList(r.value, `ttl ${ttl}, manifests emptied`);
+        else assert.equal(r.isError, true, r.text);
         restore();
         // A fast machine can come back inside the 1 ms the "1x" answer is kept.
         await sleep(20);
-        isList(await tools.call("search_code", {}), `ttl ${ttl}, after restore`);
+        isList((await search()).value, `ttl ${ttl}, after restore`);
       } finally {
-        tools.stop();
+        await server.kill();
         restore();
       }
     }
@@ -6067,13 +6029,15 @@ describe("the mcp command", () => {
     await until(async () => { const pf = w.pidfile(); return (await (await fetch(`http://127.0.0.1:${pf.port}/status`)).json()).clientCount >= 1; }, 30_000, "the client to be counted");
   });
 
-  test("--legacy-in-process answers by itself, and says it is going away", async () => {
+  test("--legacy-in-process is ignored with a note, and the shared server answers", async (t) => {
+    if (container) return t.skip("this host counts as a container");
     await w.killServer();
-    const c = w.client({ command: [...command, "--legacy-in-process"], extraEnv: { SCRYBE_NO_AUTO_DAEMON: "1" }, keepErrors: true });
+    const c = w.client({ command: [...command, "--legacy-in-process"], extraEnv: { SCRYBE_MCP_COLD_START_WAIT_MS: "20000" }, keepErrors: true });
     await c.hello();
+    await until(async () => (await c.toolNames()).includes("list_projects"), 60_000, "the server's tools");
     assert.equal((await c.call("list_projects")).value[0].id, "demo");
-    assert.ok(c.errors.includes("[scrybe] in-process MCP mode is deprecated, will be removed in v0.34.0. See `scrybe daemon install`.\n"), c.errors);
-    assert.equal(w.pidfile(), null);
+    assert.ok(c.errors.includes("[scrybe] --legacy-in-process was removed in 1.0 and is ignored: `scrybe mcp` always uses the shared server.\n"), c.errors);
+    assert.notEqual(w.pidfile(), null);
   });
 });
 

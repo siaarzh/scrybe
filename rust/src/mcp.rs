@@ -1,13 +1,9 @@
-//! MCP over stdio: newline-delimited JSON-RPC, the four read tools, same text-wrapped JSON results.
-use crate::config::VERSION;
+//! The four read tools as the server offers them over MCP: their list, argument checks and text-wrapped JSON results.
 use crate::store::Store;
 use crate::tools::{self, LookupInput};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-const LATEST_PROTOCOL: &str = "2025-06-18";
 
 pub fn tool_list() -> Value {
     json!([
@@ -71,10 +67,6 @@ pub fn tool_list() -> Value {
 
 fn pretty_text<T: Serialize>(v: &T) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
-}
-
-fn text_result<T: Serialize>(v: &T) -> Value {
-    json!({ "content": [{ "type": "text", "text": pretty_text(v) }] })
 }
 
 /// Suggests a known key for an unknown one: a shared prefix first, then a small edit distance.
@@ -239,16 +231,6 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k).and_then(Value::as_str)
 }
 
-async fn call_tool(store: &Store, params: &Value) -> Result<Value, (i64, String)> {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let empty = json!({});
-    let a = params.get("arguments").unwrap_or(&empty);
-    Ok(match run_tool(store, name, a).await? {
-        Ok(answer) => answer.content(),
-        Err(e) => text_result(&e.to_json()),
-    })
-}
-
 fn found<T: Serialize>(f: tools::Found<T>) -> Answer {
     Answer::Search { results: pretty_text(&f.results), note: f.note }
 }
@@ -325,51 +307,4 @@ mod tests {
         assert_eq!(suggest_key("qeury", &["project_id", "query"]).as_deref(), Some("query"));
         assert_eq!(suggest_key("completely_different", &["query"]), None);
     }
-}
-
-/// Answers one JSON-RPC message. None for a notification, which has no reply.
-pub async fn handle(store: &Store, req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned()?;
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-    let outcome: Result<Value, (i64, String)> = match req.get("method").and_then(Value::as_str).unwrap_or("") {
-        "initialize" => {
-            let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(LATEST_PROTOCOL);
-            Ok(json!({ "protocolVersion": version, "capabilities": { "tools": {} }, "serverInfo": { "name": "scrybe", "version": VERSION } }))
-        }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_list() })),
-        "tools/call" => call_tool(store, &params).await,
-        m => Err((-32601, format!("Method not found: {m}"))),
-    };
-    Some(match outcome {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
-    })
-}
-
-/// `mcp --legacy-in-process`: the read tools, with no server.
-pub async fn serve(store: &Store) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(req) = crate::jsstr::parse_json(&line) else {
-            write(&mut out, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } })).await?;
-            continue;
-        };
-        if let Some(msg) = handle(store, &req).await {
-            write(&mut out, &msg).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn write(out: &mut tokio::io::Stdout, msg: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(msg)?;
-    bytes.push(b'\n');
-    out.write_all(&bytes).await?;
-    out.flush().await?;
-    Ok(())
 }
