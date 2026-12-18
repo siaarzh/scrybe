@@ -291,7 +291,8 @@ jobs:
           cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/vectors/"
           # The processor goes with the vectors, since onnxruntime's arithmetic can differ between CPU models.
           case "$RUNNER_OS" in
-            Linux) CPU="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')" ;;
+            # Arm's /proc/cpuinfo has no model name; lscpu has one for both.
+            Linux) CPU="$(lscpu | sed -n 's/^Model name: *//p' | head -1)"; CPU="${CPU:-$(uname -m)}" ;;
             macOS) CPU="$(sysctl -n machdep.cpu.brand_string)" ;;
             Windows) CPU="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1).Name')" ;;
           esac
