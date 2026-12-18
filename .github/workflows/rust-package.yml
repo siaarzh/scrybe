@@ -68,7 +68,7 @@ jobs:
           - os: macos-latest
             name: macos-arm64
             target: aarch64-apple-darwin
-          # Cross-built on Apple silicon, an hour or more faster than the Intel runner; run there under Rosetta 2.
+          # Cross-built on Apple silicon, an hour or more faster than the Intel runner; run by intel-mac-tests.
           - os: macos-latest
             name: macos-x64
             target: x86_64-apple-darwin
@@ -230,14 +230,8 @@ jobs:
             [ "$MIN" = "${{ matrix.macos_min }}" ] || { echo "$b minimum macOS changed"; exit 1; }
           done
 
-      - name: Rosetta 2, to run the x86_64 build here
-        if: matrix.cross && runner.os == 'macOS'
-        run: |
-          if ! arch -x86_64 /usr/bin/true 2> /dev/null; then sudo softwareupdate --install-rosetta --agree-to-license; fi
-          arch -x86_64 /usr/bin/true
-          arch -x86_64 "target/release/scrybe-relay" --version
-
       - name: Unpack into an empty folder
+        if: ${{ !matrix.cross }}
         run: |
           U="$RUNNER_TEMP/unpacked"
           mkdir -p "$U"
@@ -245,6 +239,146 @@ jobs:
           B="$U/$PKG"
           [ "$RUNNER_OS" = "Windows" ] && B="$(cygpath -m "$B")"
           echo "B=$B" >> "$GITHUB_ENV"
+
+      - name: Smoke test the unpacked copy with the real local model
+        if: ${{ !matrix.cross }}
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRYBE_NO_AUTO_DAEMON: "1"
+        run: |
+          T="$RUNNER_TEMP"; [ "$RUNNER_OS" = "Windows" ] && T="$(cygpath -m "$T")"
+          export SCRYBE_DATA_DIR="$T/smoke-data"
+          R="$T/smoke-repo"
+          mkdir -p "$R/src" "$SCRYBE_DATA_DIR"
+          printf 'export function parseArgs(argv: string[]): Record<string, string> {\n  const out: Record<string, string> = {};\n  for (const a of argv) { const [k, v] = a.split("="); out[k] = v; }\n  return out;\n}\n' > "$R/src/args.ts"
+          printf 'def read_config(path):\n    with open(path) as f:\n        return f.read()\n' > "$R/src/config.py"
+          git -C "$R" init -q
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
+          ROOT="$R"
+          unset ORT_DYLIB_PATH
+          "$B/scrybe-rs$EXT" --version
+          "$B/scrybe-rs$EXT" project add --id smoke
+          "$B/scrybe-rs$EXT" source add -P smoke -S primary --type code --root "$ROOT"
+          OUT="$("$B/scrybe-rs$EXT" search code -P smoke --top-k 2 "parse command line arguments")"
+          echo "$OUT"
+          echo "$OUT" | grep -q "args.ts" || { echo "search did not find args.ts"; exit 1; }
+          find "$SCRYBE_DATA_DIR/models" -type f | sort
+
+      - name: Index a shared folder for the cross-system vector comparison
+        if: ${{ !matrix.cross }}
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRYBE_NO_AUTO_DAEMON: "1"
+        run: |
+          T="$RUNNER_TEMP"; W="$GITHUB_WORKSPACE"
+          [ "$RUNNER_OS" = "Windows" ] && { T="$(cygpath -m "$T")"; W="$(cygpath -m "$W")"; }
+          # Reuses the model the smoke test downloaded.
+          export SCRYBE_DATA_DIR="$T/smoke-data"
+          R="$T/vec-repo"
+          mkdir -p "$R"
+          cp -r "$W/src/plugins" "$W/docs" "$R/"
+          git -C "$R" init -q
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
+          unset ORT_DYLIB_PATH
+          "$B/scrybe-rs$EXT" project add --id vec
+          "$B/scrybe-rs$EXT" source add -P vec -S primary --type code --root "$R"
+          mkdir -p "$T/vectors"
+          cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/vectors/"
+          # The processor goes with the vectors, since onnxruntime's arithmetic can differ between CPU models.
+          case "$RUNNER_OS" in
+            # Arm's /proc/cpuinfo has no model name; lscpu has one for both.
+            Linux) CPU="$(lscpu | sed -n 's/^Model name: *//p' | head -1)"; CPU="${CPU:-$(uname -m)}" ;;
+            macOS) CPU="$(sysctl -n machdep.cpu.brand_string)" ;;
+            Windows) CPU="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1).Name')" ;;
+          esac
+          echo "CPU: $CPU"
+          echo "$CPU" | tr -d '\r' > "$T/vectors/cpu.txt"
+          cp "$T/vectors/cpu.txt" "$T/cpu.txt"
+
+      - name: Index the same folder with the jina code model
+        if: ${{ !matrix.cross }}
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRYBE_NO_AUTO_DAEMON: "1"
+        run: |
+          T="$RUNNER_TEMP"
+          [ "$RUNNER_OS" = "Windows" ] && T="$(cygpath -m "$T")"
+          export SCRYBE_DATA_DIR="$T/jina-data"
+          mkdir -p "$SCRYBE_DATA_DIR"
+          unset ORT_DYLIB_PATH
+          "$B/scrybe-rs$EXT" project list > /dev/null
+          node -e 'const f=process.argv[1],fs=require("fs"),c=JSON.parse(fs.readFileSync(f,"utf8"));c.embedding_presets.jina={provider:"local",model:"jinaai/jina-embeddings-v2-base-code"};c.assignments.code_preset="jina";fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n")' "$SCRYBE_DATA_DIR/config.json"
+          "$B/scrybe-rs$EXT" project add --id vec
+          "$B/scrybe-rs$EXT" source add -P vec -S primary --type code --root "$T/vec-repo"
+          mkdir -p "$T/jina"
+          cp -r "$SCRYBE_DATA_DIR/lancedb" "$SCRYBE_DATA_DIR/projects.json" "$T/cpu.txt" "$T/jina/"
+
+      - if: ${{ !matrix.cross }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: jina-${{ matrix.name }}
+          path: ${{ runner.temp }}/jina
+          retention-days: 14
+          if-no-files-found: error
+
+      - if: ${{ !matrix.cross }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: vectors-${{ matrix.name }}
+          path: ${{ runner.temp }}/vectors
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Contract suite against the unpacked copy
+        # A container counts as one to the build, which then starts no server of its own; Linux runs it in the next job.
+        if: matrix.container == '' && !matrix.cross
+        run: |
+          export SCRYBE_CONTRACT_BUILD=rust
+          export SCRYBE_CONTRACT_SERVER="[\"$B/scrybe-rs$EXT\",\"serve\"]"
+          export SCRYBE_CONTRACT_CLI="[\"$B/scrybe-rs$EXT\"]"
+          export SCRYBE_CONTRACT_RELAY="[\"$B/scrybe-relay$EXT\"]"
+          node --test --test-reporter=spec contract/contract.test.mjs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PKG }}
+          path: |
+            rust/dist/*.tar.gz
+            rust/dist/*.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  intel-mac-tests:
+    # The macos-x64 package is cross-built on Apple silicon; this runs it on a real Intel Mac.
+    needs: package
+    if: ${{ !cancelled() }}
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: scrybe-rs-macos-x64
+          path: ${{ runner.temp }}/artifact
+
+      - name: Unpack into an empty folder
+        run: |
+          U="$RUNNER_TEMP/unpacked"
+          mkdir -p "$U"
+          tar -xzf "$RUNNER_TEMP/artifact/scrybe-rs-macos-x64.tar.gz" -C "$U"
+          echo "B=$U/scrybe-rs-macos-x64" >> "$GITHUB_ENV"
+          echo "EXT=" >> "$GITHUB_ENV"
 
       - name: Smoke test the unpacked copy with the real local model
         working-directory: ${{ runner.temp }}
@@ -297,7 +431,6 @@ jobs:
             macOS) CPU="$(sysctl -n machdep.cpu.brand_string)" ;;
             Windows) CPU="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1).Name')" ;;
           esac
-          [ -n "${{ matrix.cross }}" ] && CPU="$CPU, x86_64 build under Rosetta 2"
           echo "CPU: $CPU"
           echo "$CPU" | tr -d '\r' > "$T/vectors/cpu.txt"
           cp "$T/vectors/cpu.txt" "$T/cpu.txt"
@@ -321,36 +454,25 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: jina-${{ matrix.name }}
+          name: jina-macos-x64
           path: ${{ runner.temp }}/jina
           retention-days: 14
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
         with:
-          name: vectors-${{ matrix.name }}
+          name: vectors-macos-x64
           path: ${{ runner.temp }}/vectors
           retention-days: 14
           if-no-files-found: error
 
       - name: Contract suite against the unpacked copy
-        # A container counts as one to the build, which then starts no server of its own; Linux runs it in the next job.
-        if: matrix.container == ''
         run: |
           export SCRYBE_CONTRACT_BUILD=rust
           export SCRYBE_CONTRACT_SERVER="[\"$B/scrybe-rs$EXT\",\"serve\"]"
           export SCRYBE_CONTRACT_CLI="[\"$B/scrybe-rs$EXT\"]"
           export SCRYBE_CONTRACT_RELAY="[\"$B/scrybe-relay$EXT\"]"
           node --test --test-reporter=spec contract/contract.test.mjs
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.PKG }}
-          path: |
-            rust/dist/*.tar.gz
-            rust/dist/*.zip
-          retention-days: 14
-          if-no-files-found: error
 
   linux-contract:
     # The Ubuntu 22.04 builds, unpacked on a current runner, against the whole contract suite.
@@ -395,7 +517,7 @@ jobs:
 
   vectors:
     # Same folder, same model, every system: how far apart are the stored vectors?
-    needs: package
+    needs: [package, intel-mac-tests]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
