@@ -1,6 +1,7 @@
 name: Publish to npm
 
-# On a v* tag: builds and checks every platform through the package workflow, then publishes each platform package
+# On a v* tag: reuses the archives and npm packages of a passing package-workflow run for the same commit, or
+# builds and checks every platform through the package workflow when there is none, then publishes each platform package
 # and `scrybe-cli` keylessly (npm trusted publishing names this file), then makes the GitHub release. `scrybe-cli`
 # goes out under the NPM_DIST_TAG repository variable (`latest` when unset).
 # Run by hand: mode "release" does everything except publish and release; mode "promote" moves `latest` to a version.
@@ -87,8 +88,39 @@ jobs:
           done
           echo "version=$WANT" >> "$GITHUB_OUTPUT"
 
-  build:
+  reuse:
+    # A passing package run for this exact commit, whose archives and npm packages have not expired.
     needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WANT="npm-tarballs scrybe-rs-linux-x64 scrybe-rs-linux-arm64 scrybe-rs-macos-arm64 scrybe-rs-macos-x64 scrybe-rs-windows-x64"
+          RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust-package.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=50" -q '.workflow_runs | sort_by(.run_number) | reverse | .[].id')"
+          for RUN in $RUNS; do
+            HAVE="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" -q '.artifacts[] | select(.expired | not) | .name')"
+            MISSING=""
+            for a in $WANT; do grep -qx "$a" <<< "$HAVE" || MISSING="$MISSING $a"; done
+            if [ -z "$MISSING" ]; then
+              echo "reusing package run $RUN for $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "run_id=$RUN" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "package run $RUN lacks:$MISSING"
+          done
+          echo "no reusable package run for $GITHUB_SHA: building" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "run_id=" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [version, reuse]
+    if: needs.reuse.outputs.run_id == ''
     uses: ./.github/workflows/rust-package.yml
     with:
       expect: linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64
@@ -96,11 +128,15 @@ jobs:
       contents: read
 
   publish:
-    # Runs only when every build, contract and install job above passed.
-    needs: [version, build]
+    # Runs only on a reused passing run, or when every build, contract and install job above passed.
+    needs: [version, reuse, build]
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.reuse.result == 'success' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.reuse.outputs.run_id != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
+      actions: read     # artifacts of the reused run
       contents: write   # gh release create
       id-token: write   # npm trusted publishing and --provenance
     env:
@@ -116,12 +152,35 @@ jobs:
       # Trusted publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
       - run: npm install -g npm@11
 
-      - uses: actions/download-artifact@v7
+      - name: The reused run's npm packages
+        if: needs.reuse.outputs.run_id != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/tarballs
+          run-id: ${{ needs.reuse.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: The reused run's archives
+        if: needs.reuse.outputs.run_id != ''
+        uses: actions/download-artifact@v7
+        with:
+          pattern: scrybe-rs-*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+          run-id: ${{ needs.reuse.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: This run's npm packages
+        if: needs.reuse.outputs.run_id == ''
+        uses: actions/download-artifact@v7
         with:
           name: npm-tarballs
           path: ${{ runner.temp }}/tarballs
 
-      - uses: actions/download-artifact@v7
+      - name: This run's archives
+        if: needs.reuse.outputs.run_id == ''
+        uses: actions/download-artifact@v7
         with:
           pattern: scrybe-rs-*
           path: ${{ runner.temp }}/archives
