@@ -33,7 +33,8 @@ permissions:
   contents: read
 
 env:
-  PLATFORMS: linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64
+  # The platform packages' names after `scrybe-cli-`.
+  PLATFORMS: linux-x64,linux-arm64,darwin-arm64,darwin-x64,windows-x64
   # Only a tag publishes; a run by hand is always a dry run unless it is on a tag and says otherwise.
   DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || !startsWith(github.ref, 'refs/tags/v') }}
 

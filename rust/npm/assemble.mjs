@@ -1,7 +1,7 @@
 // Lays out the npm packages for the native build: a small `scrybe-cli` package whose `scrybe` command starts the
 // right binary, and one package per platform holding that binary, which npm installs only on a matching system.
 // Usage: node assemble.mjs --version <v> --out <dir> [--license <file>] [--expect <platform,...>] <platform>=<folder> ...
-//   platform is one of linux-x64, linux-arm64, darwin-arm64, darwin-x64, win32-x64; its folder holds the binaries and
+//   platform is one of linux-x64, linux-arm64, darwin-arm64, darwin-x64, win32-x64 (published as scrybe-cli-windows-x64); its folder holds the binaries and
 //   THIRD-PARTY-NOTICES.txt. `scrybe-cli` lists only the platforms given; --expect refuses unless exactly those are
 //   given. Writes <out>/<package>/ for each; run `npm pack` in each to get the tarballs. Nothing is published.
 import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
@@ -12,9 +12,10 @@ export const PLATFORMS = {
   "linux-arm64": { os: "linux", cpu: "arm64", exe: "" },
   "darwin-arm64": { os: "darwin", cpu: "arm64", exe: "" },
   "darwin-x64": { os: "darwin", cpu: "x64", exe: "" },
-  "win32-x64": { os: "win32", cpu: "x64", exe: ".exe" },
+  // npm refused the name scrybe-cli-win32-x64.
+  "win32-x64": { os: "win32", cpu: "x64", exe: ".exe", npm: "windows-x64" },
 };
-export const packageName = (platform) => `scrybe-cli-${platform}`;
+export const packageName = (platform) => `scrybe-cli-${PLATFORMS[platform]?.npm ?? platform}`;
 export const NOTICES = "THIRD-PARTY-NOTICES.txt";
 
 const COMMON = {

@@ -472,7 +472,7 @@ jobs:
             platform: linux-arm64
           - os: windows-latest
             runner: windows-latest
-            platform: win32-x64
+            platform: windows-x64
           - os: macos-latest
             runner: macos-latest
             platform: darwin-arm64
@@ -577,7 +577,7 @@ jobs:
           export SCRYBE_DATA_DIR="$T/upgrade-data" SCRYBE_DAEMON_PORT=47931
           mkdir -p "$SCRYBE_DATA_DIR"
           ROOT="$(ls "$T"/tarballs/scrybe-cli-[0-9]*.tgz)"
-          NATIVE="$(ls "$T"/tarballs/scrybe-cli-win32-x64-*.tgz)"
+          NATIVE="$(ls "$T"/tarballs/scrybe-cli-windows-x64-*.tgz)"
           WANT="$(basename "$ROOT" .tgz)"; WANT="${WANT#scrybe-cli-}"
           npm install -g --no-audit --no-fund scrybe-cli@0.56.0
           echo "before: $(scrybe --version)"
