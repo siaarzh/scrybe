@@ -1,14 +1,15 @@
 // Lays out the npm packages for the native build: a small `scrybe-cli` package whose `scrybe` command starts the
 // right binary, and one package per platform holding that binary, which npm installs only on a matching system.
-// Usage: node assemble.mjs --version <v> --out <dir> [--license <file>] <platform>=<folder holding the binaries> ...
-//   platform is one of linux-x64, darwin-arm64, darwin-x64, win32-x64; its folder holds the binaries and
-//   THIRD-PARTY-NOTICES.txt. Writes <out>/<package>/ for each; run
-//   `npm pack` in each to get the tarballs. Nothing is published.
+// Usage: node assemble.mjs --version <v> --out <dir> [--license <file>] [--expect <platform,...>] <platform>=<folder> ...
+//   platform is one of linux-x64, linux-arm64, darwin-arm64, darwin-x64, win32-x64; its folder holds the binaries and
+//   THIRD-PARTY-NOTICES.txt. `scrybe-cli` lists only the platforms given; --expect refuses unless exactly those are
+//   given. Writes <out>/<package>/ for each; run `npm pack` in each to get the tarballs. Nothing is published.
 import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 
 export const PLATFORMS = {
   "linux-x64": { os: "linux", cpu: "x64", exe: "" },
+  "linux-arm64": { os: "linux", cpu: "arm64", exe: "" },
   "darwin-arm64": { os: "darwin", cpu: "arm64", exe: "" },
   "darwin-x64": { os: "darwin", cpu: "x64", exe: "" },
   "win32-x64": { os: "win32", cpu: "x64", exe: ".exe" },
@@ -23,12 +24,12 @@ const COMMON = {
 };
 
 // The launcher: finds the platform package npm installed and runs its binary with the same arguments.
-const LAUNCHER = `#!/usr/bin/env node
+const launcher = (platforms) => `#!/usr/bin/env node
 "use strict";
 const { spawnSync } = require("node:child_process");
 const { dirname, join } = require("node:path");
 
-const PACKAGES = ${JSON.stringify(Object.fromEntries(Object.entries(PLATFORMS).map(([p, v]) => [`${v.os} ${v.cpu}`, packageName(p)])), null, 2)};
+const PACKAGES = ${JSON.stringify(Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, packageName(p)])), null, 2)};
 const name = PACKAGES[\`\${process.platform} \${process.arch}\`];
 if (!name) {
   console.error(\`scrybe: there is no build for \${process.platform} \${process.arch}.\`);
@@ -55,13 +56,22 @@ function writeJson(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
 }
 
-export function assemble({ version, out, license, builds }) {
+export function assemble({ version, out, license, builds, expect }) {
+  const given = Object.keys(builds);
+  for (const platform of given) {
+    if (!PLATFORMS[platform]) throw new Error(`unknown platform ${platform}; expected one of ${Object.keys(PLATFORMS).join(", ")}`);
+  }
+  if (given.length === 0) throw new Error("no platform builds given");
+  if (expect) {
+    const missing = expect.filter((p) => !given.includes(p));
+    const extra = given.filter((p) => !expect.includes(p));
+    if (missing.length || extra.length) throw new Error(`expected exactly ${expect.join(", ")}; missing: ${missing.join(", ") || "none"}; not expected: ${extra.join(", ") || "none"}`);
+  }
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const written = [];
   for (const [platform, from] of Object.entries(builds)) {
     const p = PLATFORMS[platform];
-    if (!p) throw new Error(`unknown platform ${platform}; expected one of ${Object.keys(PLATFORMS).join(", ")}`);
     const dir = join(out, packageName(platform));
     const bin = join(dir, "bin");
     mkdirSync(bin, { recursive: true });
@@ -94,7 +104,7 @@ export function assemble({ version, out, license, builds }) {
   }
   const root = join(out, "scrybe-cli");
   mkdirSync(join(root, "bin"), { recursive: true });
-  writeFileSync(join(root, "bin", "scrybe.js"), LAUNCHER);
+  writeFileSync(join(root, "bin", "scrybe.js"), launcher(given));
   chmodSync(join(root, "bin", "scrybe.js"), 0o755);
   if (license) copyFileSync(license, join(root, "LICENSE"));
   writeJson(join(root, "package.json"), {
@@ -105,7 +115,7 @@ export function assemble({ version, out, license, builds }) {
     bin: { scrybe: "bin/scrybe.js" },
     files: ["bin/", "LICENSE"],
     engines: { node: ">=18" },
-    optionalDependencies: Object.fromEntries(Object.keys(PLATFORMS).map((p) => [packageName(p), version])),
+    optionalDependencies: Object.fromEntries(given.map((p) => [packageName(p), version])),
   });
   writeFileSync(join(root, "README.md"), "# scrybe-cli\n\nCode memory for AI agents: indexes repositories into a local vector store and answers semantic searches over the command line and MCP.\n\nhttps://github.com/siaarzh/scrybe\n");
   written.push("scrybe-cli");
@@ -124,13 +134,19 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   const version = opt("--version");
   const out = opt("--out");
   const license = opt("--license");
+  const expect = opt("--expect")?.split(",").map((p) => p.trim()).filter(Boolean);
   if (!version || !out || args.length === 0) {
-    console.error("usage: node assemble.mjs --version <v> --out <dir> [--license <file>] <platform>=<folder> ...");
+    console.error("usage: node assemble.mjs --version <v> --out <dir> [--license <file>] [--expect <platform,...>] <platform>=<folder> ...");
     process.exit(2);
   }
   const builds = Object.fromEntries(args.map((a) => {
     const i = a.indexOf("=");
     return [a.slice(0, i), a.slice(i + 1)];
   }));
-  for (const name of assemble({ version, out, license, builds })) console.log(join(out, name));
+  try {
+    for (const name of assemble({ version, out, license, builds, expect })) console.log(join(out, name));
+  } catch (e) {
+    console.error(`assemble: ${e.message}`);
+    process.exit(1);
+  }
 }

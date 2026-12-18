@@ -20,7 +20,6 @@ permissions:
 
 env:
   PROTOC_VERSION: "29.3"
-  PROTOC_SHA256: "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a"
   # The newest glibc the Linux binary may need: Ubuntu 22.04's. Debian 12 has 2.36.
   GLIBC_FLOOR: "2.35"
   # Statically linked builds carry this onnxruntime; its licence and notices come from Microsoft's archive.
@@ -37,10 +36,24 @@ jobs:
             name: linux-x64
             target: x86_64-unknown-linux-gnu
             container: ubuntu:22.04
+            protoc_arch: x86_64
+            protoc_sha256: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
             features: scrybe-rs/ort-dynamic
             ort: onnxruntime-linux-x64-1.31.0
             ort_version: "1.31.0"
             ort_sha256: cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+            ort_lib: libonnxruntime.so.1.31.0
+            ort_as: libonnxruntime.so
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            container: ubuntu:22.04
+            protoc_arch: aarch_64
+            protoc_sha256: 6427349140e01f06e049e707a58709a4f221ae73ab9a0425bc4a00c8d0e1ab32
+            features: scrybe-rs/ort-dynamic
+            ort: onnxruntime-linux-aarch64-1.31.0
+            ort_version: "1.31.0"
+            ort_sha256: c5b8b3cca31f3d643a3b313b8f42e2d0f16a4fcefd02cda343d97bd5306afaab
             ort_lib: libonnxruntime.so.1.31.0
             ort_as: libonnxruntime.so
           - os: windows-latest
@@ -83,8 +96,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git unzip xz-utils cmake clang libssl-dev binutils python3
           git config --global --add safe.directory '*'
-          curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
-          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${{ matrix.protoc_arch }}.zip"
+          echo "${{ matrix.protoc_sha256 }}  /tmp/protoc.zip" | sha256sum -c -
           unzip -q /tmp/protoc.zip -d /opt/protoc
           echo "/opt/protoc/bin" >> "$GITHUB_PATH"
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
@@ -298,11 +311,19 @@ jobs:
           if-no-files-found: error
 
   linux-contract:
-    # The Ubuntu 22.04 build, unpacked on a current runner, against the whole contract suite.
+    # The Ubuntu 22.04 builds, unpacked on a current runner, against the whole contract suite.
     needs: package
     # Runs whenever the Linux archive exists, whatever happened to the other systems.
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+      fail-fast: false
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     defaults:
       run:
@@ -317,13 +338,13 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
-          name: scrybe-rs-linux-x64
+          name: scrybe-rs-${{ matrix.name }}
           path: ${{ runner.temp }}/artifact
 
       - name: Contract suite against the Ubuntu 22.04 build
         run: |
-          tar -xzf "$RUNNER_TEMP/artifact/scrybe-rs-linux-x64.tar.gz" -C "$RUNNER_TEMP"
-          B="$RUNNER_TEMP/scrybe-rs-linux-x64"
+          tar -xzf "$RUNNER_TEMP/artifact/scrybe-rs-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP"
+          B="$RUNNER_TEMP/scrybe-rs-${{ matrix.name }}"
           export SCRYBE_CONTRACT_BUILD=rust
           export SCRYBE_CONTRACT_SERVER="[\"$B/scrybe-rs\",\"serve\"]"
           export SCRYBE_CONTRACT_CLI="[\"$B/scrybe-rs\"]"
@@ -394,7 +415,7 @@ jobs:
           ls -l "$A"
           VERSION="$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/src/config.rs)"
           BUILDS=()
-          for pair in linux-x64:linux-x64 macos-arm64:darwin-arm64 macos-x64:darwin-x64 windows-x64:win32-x64; do
+          for pair in linux-x64:linux-x64 linux-arm64:linux-arm64 macos-arm64:darwin-arm64 macos-x64:darwin-x64 windows-x64:win32-x64; do
             name="${pair%%:*}"; platform="${pair##*:}"
             if [ -f "$A/scrybe-rs-$name.tar.gz" ]; then tar -xzf "$A/scrybe-rs-$name.tar.gz" -C "$U";
             elif [ -f "$A/scrybe-rs-$name.zip" ]; then unzip -q "$A/scrybe-rs-$name.zip" -d "$U";
@@ -424,6 +445,10 @@ jobs:
             runner: ubuntu-latest
             container: ubuntu:22.04
             platform: linux-x64
+          - os: ubuntu-22.04-arm-container
+            runner: ubuntu-24.04-arm
+            container: ubuntu:22.04
+            platform: linux-arm64
           - os: windows-latest
             runner: windows-latest
             platform: win32-x64
