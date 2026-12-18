@@ -1,17 +1,72 @@
 name: Publish to npm
 
+# On a v* tag: builds and checks every platform through the package workflow, then publishes each platform package
+# and `scrybe-cli` keylessly (npm trusted publishing names this file), then makes the GitHub release.
+# Run by hand, it does everything except publish and release.
+
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, check and assemble only; publish nothing"
+        type: boolean
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PLATFORMS: linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64
+  # Only a tag publishes; a run by hand is always a dry run unless it is on a tag and says otherwise.
+  DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
-  publish:
+  version:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write   # write: needed for `gh release create`
-      id-token: write   # required for --provenance attestation
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
 
+      - name: The tag, the crate and the binary agree on the version
+        id: v
+        run: |
+          set -euo pipefail
+          CRATE="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)"
+          BINARY="$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' rust/src/config.rs)"
+          RELAY="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/relay/Cargo.toml | head -1)"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then WANT="${GITHUB_REF_NAME#v}"; else WANT="$CRATE"; fi
+          echo "tag/ref: $GITHUB_REF_NAME  crate: $CRATE  binary: $BINARY  relay: $RELAY"
+          for got in "$CRATE" "$BINARY" "$RELAY"; do
+            [ "$got" = "$WANT" ] || { echo "::error::version mismatch: want $WANT, found crate $CRATE, binary $BINARY, relay $RELAY"; exit 1; }
+          done
+          echo "version=$WANT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/rust-package.yml
+    with:
+      expect: linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64
+    permissions:
+      contents: read
+
+  publish:
+    # Runs only when every build, contract and install job above passed.
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write   # gh release create
+      id-token: write   # npm trusted publishing and --provenance
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -20,20 +75,78 @@ jobs:
           node-version: "22.x"
           registry-url: "https://registry.npmjs.org"
 
-      - run: npm ci
+      # Trusted publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
+      - run: npm install -g npm@11
 
-      - run: npm run build
+      - uses: actions/download-artifact@v7
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/tarballs
 
-      # NOTE: the test suite is intentionally NOT run here. The local-embedder
-      # test sidecar downloads a model from HuggingFace at runtime, and HF
-      # throttles/blocks GitHub Actions runner IP ranges (the model fetch fails
-      # with "TypeError: fetch failed"). The build/typecheck above is the CI gate;
-      # the full suite is run locally/offline (the model is cached there) before tagging.
-      # If a network-free model fixture is added later, restore `npm test` here.
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: scrybe-rs-*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
 
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Every expected package and archive is here, at this version
+        run: |
+          set -euo pipefail
+          ls -l "$RUNNER_TEMP/tarballs" "$RUNNER_TEMP/archives"
+          for p in ${PLATFORMS//,/ }; do
+            [ -f "$RUNNER_TEMP/tarballs/scrybe-cli-$p-$VERSION.tgz" ] || { echo "::error::no scrybe-cli-$p-$VERSION.tgz"; exit 1; }
+          done
+          [ -f "$RUNNER_TEMP/tarballs/scrybe-cli-$VERSION.tgz" ] || { echo "::error::no scrybe-cli-$VERSION.tgz"; exit 1; }
+          for a in linux-x64 linux-arm64 macos-arm64 macos-x64; do [ -f "$RUNNER_TEMP/archives/scrybe-rs-$a.tar.gz" ] || { echo "::error::no scrybe-rs-$a.tar.gz"; exit 1; }; done
+          [ -f "$RUNNER_TEMP/archives/scrybe-rs-windows-x64.zip" ] || { echo "::error::no scrybe-rs-windows-x64.zip"; exit 1; }
+          tar -xzOf "$RUNNER_TEMP/tarballs/scrybe-cli-$VERSION.tgz" package/package.json | node -e '
+            const pkg = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const want = process.env.PLATFORMS.split(",").map((p) => `scrybe-cli-${p}`).sort();
+            const got = Object.keys(pkg.optionalDependencies).sort();
+            if (JSON.stringify(got) !== JSON.stringify(want) || Object.values(pkg.optionalDependencies).some((v) => v !== process.env.VERSION)) {
+              console.error(`::error::scrybe-cli lists ${JSON.stringify(pkg.optionalDependencies)}`);
+              process.exit(1);
+            }'
+
+      - name: Publish the platform packages
+        run: |
+          set -euo pipefail
+          for p in ${PLATFORMS//,/ }; do
+            name="scrybe-cli-$p"
+            if [ -z "$(npm view "$name" name 2>/dev/null || true)" ]; then
+              echo "::error::$name is not on the registry (or the registry did not answer). Publish the placeholder by hand once (npm publish of a $name@0.0.0-init package), then add this repository's publish.yml as its trusted publisher on npmjs.com with \"npm publish\" allowed, and run the release again within 2 days."
+              exit 1
+            fi
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+              echo "$name@$VERSION is already published: skipped"
+              continue
+            fi
+            if [ "$DRY_RUN" = true ]; then echo "dry run: would publish $name@$VERSION"; continue; fi
+            npm publish "$RUNNER_TEMP/tarballs/$name-$VERSION.tgz" --provenance --access public --loglevel verbose
+          done
+
+      - name: Wait for the platform packages to be visible
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -euo pipefail
+          for p in ${PLATFORMS//,/ }; do
+            for i in $(seq 60); do
+              [ "$(npm view "scrybe-cli-$p@$VERSION" version 2>/dev/null || true)" = "$VERSION" ] && break
+              [ "$i" = 60 ] && { echo "::error::scrybe-cli-$p@$VERSION is not visible after 10 minutes"; exit 1; }
+              sleep 10
+            done
+          done
+
+      - name: Publish scrybe-cli
+        run: |
+          set -euo pipefail
+          if [ "$(npm view "scrybe-cli@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+            echo "scrybe-cli@$VERSION is already published: skipped"
+          elif [ "$DRY_RUN" = true ]; then
+            echo "dry run: would publish scrybe-cli@$VERSION"
+          else
+            npm publish "$RUNNER_TEMP/tarballs/scrybe-cli-$VERSION.tgz" --provenance --access public --loglevel verbose
+          fi
 
       - name: Create GitHub Release from CHANGELOG
         env:
@@ -41,8 +154,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          A="$RUNNER_TEMP/archives"
+          ASSETS=("$A"/scrybe-rs-*.tar.gz "$A"/scrybe-rs-*.zip)
+          # Each platform links its own set of crates, so each gets its own notices file.
+          mkdir -p "$RUNNER_TEMP/notices"
+          for f in "$A"/scrybe-rs-*.tar.gz; do
+            n="$(basename "$f" .tar.gz)"
+            tar -xzOf "$f" "$n/THIRD-PARTY-NOTICES.txt" > "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES-${n#scrybe-rs-}.txt"
+          done
+          unzip -p "$A/scrybe-rs-windows-x64.zip" "scrybe-rs-windows-x64/THIRD-PARTY-NOTICES.txt" > "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES-windows-x64.txt"
+          ASSETS+=("$RUNNER_TEMP"/notices/*.txt)
+          ls -l "${ASSETS[@]}"
+          if [ "$DRY_RUN" = true ]; then echo "dry run: no release made"; exit 0; fi
           version="${TAG#v}"
-          # Extract the section between "## [<version>] — DATE" and the next "## ["
+          # The section between "## [<version>] — DATE" and the next "## [".
           notes=$(awk -v v="$version" '
             $0 ~ "^## \\[" v "\\]" { capture=1; next }
             capture && /^## \[/ { exit }
@@ -50,7 +175,7 @@ jobs:
           ' CHANGELOG.md | sed -e 's/^---$//' | awk 'NF || prev_blank == 0 { print; prev_blank = !NF }')
           if [ -z "$(echo "$notes" | tr -d '[:space:]')" ]; then
             echo "No CHANGELOG entry for $TAG; falling back to --generate-notes."
-            gh release create "$TAG" --title "$TAG" --latest --generate-notes
+            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" --latest --generate-notes
           else
-            gh release create "$TAG" --title "$TAG" --latest --notes "$notes"
+            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" --latest --notes "$notes"
           fi

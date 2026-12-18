@@ -4,12 +4,18 @@ name: Rust package
 # unpacked into an empty folder, it downloads the local model, indexes a small repo and answers a search,
 # then passes the contract suite. Linux is built and smoke-tested on Ubuntu 22.04 so it runs on that and
 # anything newer. Linux and Intel Macs load Microsoft's official onnxruntime library shipped beside the
-# binary: the prebuilt static one needs a newer glibc than 22.04 has, and none exists for Intel Macs. Uploads the archives to the run only. Nothing is released or published.
+# binary: the prebuilt static one needs a newer glibc than 22.04 has, and none exists for Intel Macs. Uploads the archives to the run only. Nothing is released or published here; the release workflow calls this one and publishes what it uploads.
 
 on:
   push:
     branches: ["rust/rewrite"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      expect:
+        description: "Comma-separated npm platforms that must all be packed, or empty to pack whatever was built"
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -410,6 +416,8 @@ jobs:
           merge-multiple: true
 
       - name: Assemble and pack
+        env:
+          EXPECT_PLATFORMS: ${{ inputs.expect }}
         run: |
           A="$RUNNER_TEMP/archives"; U="$RUNNER_TEMP/unpacked"; mkdir -p "$U"
           ls -l "$A"
@@ -422,7 +430,9 @@ jobs:
             else echo "no archive for $name: its package is left out"; continue; fi
             BUILDS+=("$platform=$U/scrybe-rs-$name")
           done
-          node rust/npm/assemble.mjs --version "$VERSION" --out "$RUNNER_TEMP/npm" --license LICENSE "${BUILDS[@]}"
+          EXPECT=()
+          [ -n "$EXPECT_PLATFORMS" ] && EXPECT=(--expect "$EXPECT_PLATFORMS")
+          node rust/npm/assemble.mjs --version "$VERSION" --out "$RUNNER_TEMP/npm" --license LICENSE "${EXPECT[@]}" "${BUILDS[@]}"
           mkdir -p npm-tarballs
           for d in "$RUNNER_TEMP"/npm/*/; do (cd "$d" && npm pack --silent --pack-destination "$GITHUB_WORKSPACE/npm-tarballs"); done
           { echo "### npm packages ($VERSION)"; echo '```'; ls -l npm-tarballs; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
