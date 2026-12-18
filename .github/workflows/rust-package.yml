@@ -23,6 +23,10 @@ env:
   PROTOC_SHA256: "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a"
   # The newest glibc the Linux binary may need: Ubuntu 22.04's. Debian 12 has 2.36.
   GLIBC_FLOOR: "2.35"
+  # Statically linked builds carry this onnxruntime; its licence and notices come from Microsoft's archive.
+  ORT_NOTICES: onnxruntime-linux-x64-1.31.0
+  ORT_NOTICES_URL: https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz
+  ORT_NOTICES_SHA256: cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
 
 jobs:
   package:
@@ -31,6 +35,7 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x64
+            target: x86_64-unknown-linux-gnu
             container: ubuntu:22.04
             features: scrybe-rs/ort-dynamic
             ort: onnxruntime-linux-x64-1.31.0
@@ -40,10 +45,13 @@ jobs:
             ort_as: libonnxruntime.so
           - os: windows-latest
             name: windows-x64
+            target: x86_64-pc-windows-msvc
           - os: macos-latest
             name: macos-arm64
+            target: aarch64-apple-darwin
           - os: macos-15-intel
             name: macos-x64
+            target: x86_64-apple-darwin
             features: scrybe-rs/ort-dynamic
             # Microsoft's last Intel Mac build.
             ort: onnxruntime-osx-x86_64-1.23.2
@@ -127,12 +135,24 @@ jobs:
           cp "$RUNNER_TEMP/${{ matrix.ort }}/lib/${{ matrix.ort_lib }}" "target/release/${{ matrix.ort_as }}"
           cp "$RUNNER_TEMP/${{ matrix.ort }}/LICENSE" target/release/onnxruntime-LICENSE.txt
 
+      - name: Third-party notices
+        run: |
+          ORT_DIR="$RUNNER_TEMP/${{ matrix.ort }}"
+          if [ -z "${{ matrix.ort }}" ]; then
+            curl -fsSL -o "$RUNNER_TEMP/ort-notices.tgz" "$ORT_NOTICES_URL"
+            if command -v sha256sum > /dev/null; then echo "$ORT_NOTICES_SHA256  $RUNNER_TEMP/ort-notices.tgz" | sha256sum -c -; else echo "$ORT_NOTICES_SHA256  $RUNNER_TEMP/ort-notices.tgz" | shasum -a 256 -c -; fi
+            tar -xzf "$RUNNER_TEMP/ort-notices.tgz" -C "$RUNNER_TEMP"
+            ORT_DIR="$RUNNER_TEMP/$ORT_NOTICES"
+          fi
+          [ "$RUNNER_OS" = "Windows" ] && ORT_DIR="$(cygpath -m "$ORT_DIR")"
+          node npm/notices.mjs --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }} --onnxruntime "$ORT_DIR" --out target/release/THIRD-PARTY-NOTICES.txt
+
       - name: Pack
         run: |
           EXT=""; [ "$RUNNER_OS" = "Windows" ] && EXT=".exe"
           PKG="scrybe-rs-${{ matrix.name }}"
           mkdir -p "dist/$PKG"
-          cp "target/release/scrybe-rs$EXT" "target/release/scrybe-relay$EXT" "dist/$PKG/"
+          cp "target/release/scrybe-rs$EXT" "target/release/scrybe-relay$EXT" target/release/THIRD-PARTY-NOTICES.txt "dist/$PKG/"
           # Any shared library the build placed next to the binary has to ship with it.
           find target/release -maxdepth 1 \( -name '*onnxruntime*' -o -name '*.dll' -o -name '*.dylib' -o -name '*.so*' \) -type f -exec cp {} "dist/$PKG/" \;
           cd dist

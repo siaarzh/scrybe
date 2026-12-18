@@ -1,7 +1,8 @@
 // Lays out the npm packages for the native build: a small `scrybe-cli` package whose `scrybe` command starts the
 // right binary, and one package per platform holding that binary, which npm installs only on a matching system.
 // Usage: node assemble.mjs --version <v> --out <dir> [--license <file>] <platform>=<folder holding the binaries> ...
-//   platform is one of linux-x64, darwin-arm64, darwin-x64, win32-x64. Writes <out>/<package>/ for each; run
+//   platform is one of linux-x64, darwin-arm64, darwin-x64, win32-x64; its folder holds the binaries and
+//   THIRD-PARTY-NOTICES.txt. Writes <out>/<package>/ for each; run
 //   `npm pack` in each to get the tarballs. Nothing is published.
 import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ export const PLATFORMS = {
   "win32-x64": { os: "win32", cpu: "x64", exe: ".exe" },
 };
 export const packageName = (platform) => `scrybe-cli-${platform}`;
+export const NOTICES = "THIRD-PARTY-NOTICES.txt";
 
 const COMMON = {
   license: "MIT",
@@ -63,12 +65,16 @@ export function assemble({ version, out, license, builds }) {
     const dir = join(out, packageName(platform));
     const bin = join(dir, "bin");
     mkdirSync(bin, { recursive: true });
-    for (const required of [`scrybe-rs${p.exe}`, `scrybe-relay${p.exe}`]) {
+    for (const required of [`scrybe-rs${p.exe}`, `scrybe-relay${p.exe}`, NOTICES]) {
       if (!statSync(join(from, required), { throwIfNoEntry: false })?.isFile()) throw new Error(`${platform}: ${required} is not in ${from}`);
     }
     // The binaries and anything shipped beside them (a shared onnxruntime library and its licence).
     for (const f of readdirSync(from)) {
       if (!statSync(join(from, f)).isFile()) continue;
+      if (f === NOTICES) {
+        copyFileSync(join(from, f), join(dir, f));
+        continue;
+      }
       copyFileSync(join(from, f), join(bin, f));
       if (!p.exe && (f === "scrybe-rs" || f === "scrybe-relay")) chmodSync(join(bin, f), 0o755);
     }
@@ -80,7 +86,7 @@ export function assemble({ version, out, license, builds }) {
       ...COMMON,
       os: [p.os],
       cpu: [p.cpu],
-      files: ["bin/", "LICENSE"],
+      files: ["bin/", "LICENSE", NOTICES],
       preferUnplugged: true,
     });
     writeFileSync(join(dir, "README.md"), `# ${packageName(platform)}\n\nThe native scrybe binary for ${p.os} ${p.cpu}. Install \`scrybe-cli\`, which depends on this package and runs it.\n`);
