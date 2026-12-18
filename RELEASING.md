@@ -14,7 +14,7 @@ Pushing a tag `vX.Y.Z` starts one workflow that:
 
 1. Builds the release binaries for each platform: Linux x64, Linux arm64, macOS on Apple silicon, macOS on Intel and Windows x64.
 2. Checks each packed build on its own system (fresh folder, real model download, index, search, contract suite).
-3. Publishes the platform packages (`scrybe-cli-linux-x64`, `scrybe-cli-linux-arm64`, `scrybe-cli-darwin-arm64`, `scrybe-cli-darwin-x64`, `scrybe-cli-win32-x64`), then `scrybe-cli` last, because its `optionalDependencies` pin those exact versions. A package already at that version is skipped, so a failed run can be re-run.
+3. Publishes the platform packages (`scrybe-cli-linux-x64`, `scrybe-cli-linux-arm64`, `scrybe-cli-darwin-arm64`, `scrybe-cli-darwin-x64`, `scrybe-cli-windows-x64`), then `scrybe-cli` last, because its `optionalDependencies` pin those exact versions. A package already at that version is skipped, so a failed run can be re-run.
 4. Creates the GitHub release from the version's `CHANGELOG.md` section.
 
 The whole run takes about 2.5 hours; the Intel Mac build is the slow one. Publishing is keyless: npm trusts this repository's workflow through a trusted publisher on each package, and no npm token exists in the repository.

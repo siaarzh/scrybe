@@ -30,7 +30,7 @@ scrybe is now a native program written in Rust, replacing the Node.js build. Eve
   - `scrybe-cli-linux-arm64`
   - `scrybe-cli-darwin-arm64`
   - `scrybe-cli-darwin-x64`
-  - `scrybe-cli-win32-x64`
+  - `scrybe-cli-windows-x64`
 - Installing with `--omit=optional` or `--no-optional` leaves the binary out, and `scrybe` then stops with a message naming the missing package. Reinstall without that flag.
 - Requirements: Node.js 18 or newer, only to run the launcher (0.56 needed 22.13). Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later). macOS runs on Apple silicon and Intel, Windows on x64. An install takes about 250 MB on disk, against about 1.8 GB for 0.56.
 - Memory and speed. Measured on one 16 GB Linux machine with the local `jina-embeddings-v2-base-code` model, one or two runs each, so expect different numbers on other machines:
