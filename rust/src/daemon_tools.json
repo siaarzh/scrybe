@@ -1,0 +1,895 @@
+[
+ {
+  "name": "reindex_all",
+  "description": "Incrementally reindex all registered projects (all sources) in the background. Returns a job_id to poll with reindex_status.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "reindex_project",
+  "description": "Trigger background reindexing of all sources in a project. Returns a job_id to poll with reindex_status.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "full",
+      "incremental"
+     ],
+     "default": "incremental"
+    },
+    "source_ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Sources to reindex. Required when mode is 'full'."
+    },
+    "branch": {
+     "type": "string",
+     "description": "Branch to index for code sources (default: current HEAD)"
+    },
+    "content_ref": {
+     "type": "string",
+     "description": "Git ref to read content from (e.g. 'origin/dev'). When set, content is read from this ref while 'branch' remains the stored label. Defaults to 'branch'."
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "reindex_source",
+  "description": "Trigger background reindexing of a single source. Returns a job_id to poll with reindex_status.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "full",
+      "incremental"
+     ],
+     "default": "incremental"
+    },
+    "branch": {
+     "type": "string",
+     "description": "Branch to index for code sources (default: current HEAD)"
+    },
+    "content_ref": {
+     "type": "string",
+     "description": "Git ref to read content from (e.g. 'origin/dev'). When set, content is read from this ref while 'branch' remains the stored label. Defaults to 'branch'."
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "reindex_status",
+  "description": "Get the status of a background reindex job",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "job_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "job_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "cancel_reindex",
+  "description": "Cancel a running reindex job",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "job_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Cancel only this source (omit to cancel entire job)"
+    }
+   },
+   "required": [
+    "job_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_jobs",
+  "description": "List background reindex jobs. Like 'docker ps' — shows all jobs or filter by status.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "status": {
+     "type": "string",
+     "enum": [
+      "queued",
+      "running",
+      "paused",
+      "deferred_memory",
+      "done",
+      "failed",
+      "cancelled",
+      "interrupted"
+     ],
+     "description": "Filter by status (omit for all jobs)"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "queue_status",
+  "description": "Check what is currently running or queued in the reindex queue. Before triggering a reindex, call this to see if the daemon already has a pending or in-flight job for the project — polling reindex_status on the existing job is cheaper than submitting a duplicate. The awaiting_migration array lists large local-embedder sources that need a manual full reindex after an embedding-config upgrade.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Filter to a specific project (omit for all)"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "init",
+  "description": "Configure scrybe embedding providers and enqueue an initial index of all registered projects. Writes config.json and .env, then submits a reindex job for every registered project and returns a job_id to poll with reindex_status. API providers (voyage, openai, custom) are verified synchronously (key validity + dimension probe) — a bad key returns status 'validation_failed' immediately. The local provider is NOT verified synchronously: its model download and load are deferred into the reindex job (so init returns promptly instead of blocking on a multi-MB download). Poll reindex_status — a cold local model first reports a 'downloading-model' phase, and a load failure surfaces a friendly error on the job. If scrybe is already configured, returns status 'already_configured' without overwriting unless reconfigure:true is passed. Supported providers: local (default, no key needed), voyage, openai, custom (OpenAI-compatible endpoint).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "code_provider": {
+     "type": "string",
+     "enum": [
+      "local",
+      "voyage",
+      "openai",
+      "custom"
+     ],
+     "description": "Embedding provider for code sources. Default: 'local' (offline, no API key required)"
+    },
+    "code_model": {
+     "type": "string",
+     "description": "Model name for code sources. Defaults to provider default when omitted."
+    },
+    "code_api_key": {
+     "type": "string",
+     "description": "API key for code provider. Required for voyage, openai, or custom."
+    },
+    "code_base_url": {
+     "type": "string",
+     "description": "API base URL (required when code_provider = 'custom')"
+    },
+    "code_dim": {
+     "type": "number",
+     "description": "Expected dimensions for a custom code provider. Inferred from the float probe when omitted; a mismatch is rejected."
+    },
+    "code_encoding_format": {
+     "type": "string",
+     "enum": [
+      "float"
+     ],
+     "description": "Response encoding for a custom code provider. Defaults to float; setup verifies and persists this encoding."
+    },
+    "text_provider": {
+     "type": "string",
+     "enum": [
+      "local",
+      "voyage",
+      "openai",
+      "custom"
+     ],
+     "description": "Provider for text/knowledge sources. Defaults to same as code_provider."
+    },
+    "text_model": {
+     "type": "string",
+     "description": "Model for text/knowledge sources. Defaults to provider text model."
+    },
+    "text_api_key": {
+     "type": "string",
+     "description": "API key for text provider (only needed if text_provider differs from code_provider)."
+    },
+    "text_base_url": {
+     "type": "string",
+     "description": "Base URL for custom text provider."
+    },
+    "text_dim": {
+     "type": "number",
+     "description": "Expected dimensions for a custom text provider. Inferred from the float probe when omitted; a mismatch is rejected."
+    },
+    "text_encoding_format": {
+     "type": "string",
+     "enum": [
+      "float"
+     ],
+     "description": "Response encoding for a custom text provider. Defaults to float; setup verifies and persists this encoding."
+    },
+    "rerank_provider": {
+     "type": "string",
+     "description": "Reranker provider. Must match one of the embedding providers above."
+    },
+    "rerank_model": {
+     "type": "string",
+     "description": "Reranker model name (required when rerank_provider is set)."
+    },
+    "reconfigure": {
+     "type": "boolean",
+     "description": "When true, overwrite existing config even if already configured. Default: false."
+    }
+   },
+   "required": [
+    "code_provider"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "doctor",
+  "description": "Run a full scrybe health check and return a structured report. Checks cover: install integrity, Node version, DATA_DIR, embedding provider config & auth, data integrity (schema version, LanceDB tables, branch-tags.db), registered project freshness, daemon status (pidfile, HTTP health, autostart), git hooks, fetch-poller sync, and MCP config. Each check result includes an optional `remedy` field with actionable fix instructions. Use `section` to filter results to a specific category (e.g. 'Daemon', 'Embedding Provider'). Returns `healthy: true` when there are no `fail`-status checks.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "section": {
+     "type": "string",
+     "description": "Optional section filter. Limits returned checks to those whose `section` matches this value. Example: 'Daemon', 'Embedding Provider', 'Data Integrity'. Omit to return all checks."
+    }
+   },
+   "required": []
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "status",
+  "description": "Return a quick scrybe status snapshot: config present, daemon running, embedding provider/model, API key presence, and index coverage by source and branch. The optional tree shows folder counts and missing code files. This read-only call does not validate credentials or run checks. For a full health check with remediation advice, use the `doctor` tool instead.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "tree": {
+     "type": "object",
+     "description": "Optional per-folder coverage for a code source",
+     "properties": {
+      "project_id": { "type": "string" },
+      "source_id": { "type": "string" },
+      "branch": { "type": "string" },
+      "depth": { "type": "integer", "default": 2 }
+     },
+     "required": ["project_id", "source_id"]
+    }
+   },
+   "required": []
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "gc",
+  "description": "Run garbage collection: remove orphan chunks and compact LanceDB tables. Routes through the daemon queue when available (prevents write races with active reindex jobs). Cancels any pending auto-gc jobs in the same scope. Pass project_id to limit scope; omit for all projects.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Limit gc to a specific project (omit for all projects)"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Limit gc to a specific source within the project"
+    }
+   }
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_pinned_branches",
+  "description": "List branches pinned for background daemon indexing on a project's code source(s). Pinned branches are kept current by the daemon without requiring a manual scrybe index --branch call.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Specific source (omit to list all code sources)"
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pin_branches",
+  "description": "Add (or replace) pinned branches on a code source. mode='add' (default) merges with the existing list; mode='set' replaces it. Returns warnings if pinned count exceeds 20 or if a branch has no ignore coverage.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier (default: primary)"
+    },
+    "branches": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Branch names to pin"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "add",
+      "set"
+     ],
+     "description": "add (default) or set (replace)"
+    }
+   },
+   "required": [
+    "project_id",
+    "branches"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "unpin_branches",
+  "description": "Remove branches from the pinned list. Silently no-ops on branches not currently pinned. Does NOT delete indexed data — run scrybe gc to remove orphan chunks.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier (default: primary)"
+    },
+    "branches": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Branch names to unpin"
+    }
+   },
+   "required": [
+    "project_id",
+    "branches"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "add_source",
+  "description": "Add an indexable source to a project (code repo, GitLab/GitHub/Forgejo issues, etc.) and auto-enqueue a reindex. Returns a job_id to poll with reindex_status.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "User-defined label, e.g. \"code\", \"gitlab-issues\""
+    },
+    "source_type": {
+     "type": "string",
+     "enum": [
+      "code",
+      "ticket"
+     ],
+     "description": "Source type: code | ticket"
+    },
+    "root_path": {
+     "type": "string",
+     "description": "Absolute path to repo root (required for type=code)"
+    },
+    "languages": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Language hints for code source"
+    },
+    "provider": {
+     "type": "string",
+     "enum": [
+      "gitlab",
+      "github",
+      "forgejo"
+     ],
+     "description": "Ticket provider (default: gitlab)"
+    },
+    "url": {
+     "type": "string",
+     "description": "Provider base URL. Required for GitLab and Forgejo (the instance root); optional for GitHub (defaults to https://api.github.com)"
+    },
+    "project": {
+     "type": "string",
+     "description": "Provider-scoped project identifier: GitLab numeric id or path; GitHub or Forgejo owner/repo"
+    },
+    "token": {
+     "type": "string",
+     "description": "Personal access token (literal or ${VAR} form)"
+    },
+    "gitlab_url": {
+     "type": "string",
+     "description": "[deprecated: use url] GitLab instance base URL"
+    },
+    "gitlab_project_id": {
+     "type": "string",
+     "description": "[deprecated: use project] GitLab project ID or path"
+    },
+    "gitlab_token": {
+     "type": "string",
+     "description": "[deprecated: use token] GitLab personal access token"
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id",
+    "source_type"
+   ]
+  },
+  "annotations": {
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "add_project",
+  "description": "Register a new project container. Add sources to it with source add.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Unique project identifier"
+    },
+    "description": {
+     "type": "string",
+     "description": "Human-readable description"
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "update_project",
+  "description": "Update a project's description.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "remove_project",
+  "description": "Unregister a project and drop all its source tables (vector data deleted).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "update_source",
+  "description": "Update an existing source's config — e.g. refresh a token, change root path, or update language hints. Only the fields you provide are changed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string"
+    },
+    "url": {
+     "type": "string",
+     "description": "Provider base URL"
+    },
+    "project": {
+     "type": "string",
+     "description": "Provider-scoped project identifier"
+    },
+    "token": {
+     "type": "string",
+     "description": "New personal access token (literal or ${VAR} form)"
+    },
+    "gitlab_token": {
+     "type": "string",
+     "description": "[deprecated: use token] New GitLab personal access token"
+    },
+    "gitlab_url": {
+     "type": "string",
+     "description": "[deprecated: use url] GitLab instance base URL"
+    },
+    "gitlab_project_id": {
+     "type": "string",
+     "description": "[deprecated: use project] GitLab project ID or path"
+    },
+    "root_path": {
+     "type": "string",
+     "description": "Absolute path to repo root"
+    },
+    "languages": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Language hints"
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "remove_source",
+  "description": "Remove a source from a project and drop its vector table.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_branches",
+  "description": "List branches that have been indexed for a project's sources. Each code source maintains separate indexed chunks per branch. Non-code sources (tickets) always use the branch sentinel '*'. `full_build_incomplete` lists branches whose last full build has not finished; their results may be partial until a later run completes.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Limit to a specific source (omit for all sources)"
+    }
+   },
+   "required": [
+    "project_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "set_private_ignore",
+  "description": "Set or clear private ignore rules for a code source. **Replaces the entire file content** — to add a single pattern to existing rules, call `get_private_ignore` first, append your pattern, then call `set_private_ignore` with the concatenated content. Pass empty string to delete the file. Only code sources are supported (knowledge sources have a different ignore model). Returns `{ ok, path, action, hint }`. `hint` includes the exact reindex command to apply changes.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Project identifier"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier (must be a code source)"
+    },
+    "content": {
+     "type": "string",
+     "description": "Full new content of the private ignore file (gitignore syntax). Empty string = delete the file (no private ignore rules)."
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id",
+    "content"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_private_ignore",
+  "description": "Read the current private ignore content for a code source. Returns `null` if no file exists. Use before `set_private_ignore` when adding patterns to existing rules.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Project identifier"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier"
+    }
+   },
+   "required": [
+    "project_id",
+    "source_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_private_ignores",
+  "description": "Enumerate all private ignore files across all registered projects. Returns metadata only (project_id, source_id, mtime, rule_count). For full content, use `get_private_ignore`.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string",
+     "description": "Limit to a specific project (omit for all projects)"
+    }
+   },
+   "required": []
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "index_ephemeral",
+  "description": "Index an open MR's remote branch under a throwaway '_ephemeral/' label, for searching a PR's content without disturbing the project's normally indexed branches. scrybe does NOT fetch — fetch the ref yourself first (e.g. 'git fetch origin <branch>'), then call this tool; it errors clearly if the ref isn't resolvable locally. Label rule: defaults to '_ephemeral/mr-<branch>' (override with 'label', still forced under the '_ephemeral/' prefix). If 'branch' is already a full ref (starts with 'refs/' or 'origin/'), it is used as the content source directly and the label is derived from its last path segment. Never creates a pinned_branches entry and is invisible to the fetch-poller and 'branch pin' — call drop_ephemeral to remove it once the MR closes.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "branch": {
+     "type": "string",
+     "description": "Already-fetched MR branch name, or a full ref (e.g. 'refs/scrybe-ephemeral/mr-42', 'origin/feature-x')"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier (default: primary)"
+    },
+    "label": {
+     "type": "string",
+     "description": "Override the ephemeral label (still forced under '_ephemeral/')"
+    }
+   },
+   "required": [
+    "project_id",
+    "branch"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "drop_ephemeral",
+  "description": "Remove an '_ephemeral/' label created by index_ephemeral: deletes its branch_tags/branch_state/hashes (via deleteBranch) then runs a source-scoped gc to reclaim the now-orphaned chunks (chunks still shared with another indexed branch survive). Refuses to drop any label that isn't under the '_ephemeral/' prefix — this verb must never remove a real branch like 'dev' or 'master'. Idempotent: dropping an already-gone label is a no-op success.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project_id": {
+     "type": "string"
+    },
+    "label": {
+     "type": "string",
+     "description": "The '_ephemeral/...' label to drop (as returned by index_ephemeral)"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "Source identifier (default: primary)"
+    }
+   },
+   "required": [
+    "project_id",
+    "label"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "add_embedding_preset",
+  "description": "Add a new embedding preset to the configuration. Presets are named references to embedding models with provider, model, and optional credentials. Catalog providers (voyage, openai, local) derive base_url and dimensions from the catalog. Custom provider requires explicit base_url and dim; it may specify the endpoint response encoding. Returns ok:true and the preset name on success.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Unique preset name"
+    },
+    "provider": {
+     "type": "string",
+     "description": "Provider key: voyage, openai, local, or custom"
+    },
+    "model": {
+     "type": "string",
+     "description": "Model name from the provider catalog (or custom model for custom provider)"
+    },
+    "credentials": {
+     "type": "string",
+     "description": "Literal credential value or ${VAR} reference to environment variable"
+    },
+    "credentials_from": {
+     "type": "string",
+     "description": "Reuse credentials from another preset (for rerank presets)"
+    },
+    "base_url": {
+     "type": "string",
+     "description": "API base URL (required for custom provider only)"
+    },
+    "dim": {
+     "type": "number",
+     "description": "Embedding dimensions (required for custom provider only)"
+    },
+    "encoding_format": {
+     "type": "string",
+     "enum": [
+      "float"
+     ],
+     "description": "Embedding response encoding for a custom provider. Use float for compatible local servers returning JSON number arrays."
+    }
+   },
+   "required": [
+    "name",
+    "provider",
+    "model"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "assign_preset",
+  "description": "Assign an embedding preset to a slot (code, text, or rerank). Returns requires_reindex: true when the new preset differs in (model, dim, provider) from the previous assignment; returns false for preset renames that preserve the embedding triple. Slot 'rerank' accepts 'none' as preset_name to clear the assignment.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "slot": {
+     "type": "string",
+     "enum": [
+      "code",
+      "text",
+      "rerank"
+     ],
+     "description": "Preset slot to assign to"
+    },
+    "preset_name": {
+     "type": "string",
+     "description": "Preset name to assign (or 'none' for rerank)"
+    }
+   },
+   "required": [
+    "slot",
+    "preset_name"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ }
+]

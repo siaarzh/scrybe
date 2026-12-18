@@ -1,0 +1,86 @@
+[package]
+name = "scrybe-rs"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Code memory for AI agents: local semantic code search over the command line and MCP."
+publish = false
+
+[[bin]]
+name = "scrybe-rs"
+path = "src/main.rs"
+
+[workspace]
+members = ["relay"]
+
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+# Load onnxruntime at run time (ORT_DYLIB_PATH, or the library beside the binary): the Linux and Intel Mac packages.
+ort-dynamic = ["ort/load-dynamic"]
+
+[dependencies]
+scrybe-relay = { path = "relay" }
+# Pinned to the version the TypeScript code uses, so on-disk format and ranking stay comparable.
+lancedb = { version = "=0.37.1", default-features = false }
+arrow-array = "58"
+arrow-schema = "58"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "sync", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+libc = "0.2"
+chrono = "0.4"
+rusqlite = { version = "0.41", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-native"] }
+ndarray = "0.17"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+regex = "1"
+notify = "8"
+sha2 = "0.11"
+base64 = "0.22"
+# Already in the tree through lancedb, with these features.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+ignore = "0.4"
+tree-sitter = "0.27"
+# Same grammar versions as package.json, so parse trees match.
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-javascript = "=0.23.1"
+tree-sitter-c-sharp = "=0.23.1"
+tree-sitter-python = "=0.23.4"
+tree-sitter-go = "=0.23.4"
+tree-sitter-rust = "=0.23.1"
+tree-sitter-java = "=0.23.5"
+tree-sitter-ruby = "=0.23.1"
+tree-sitter-c = "=0.23.2"
+tree-sitter-cpp = "=0.23.4"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+debug = 0
+lto = false
+codegen-units = 16
+incremental = false
+strip = true
+
+# Generated parsers are huge C files. Lower optimisation keeps the compile cool on small machines.
+[profile.release.package.tree-sitter-c-sharp]
+opt-level = 1
+[profile.release.package.tree-sitter-cpp]
+opt-level = 1
+[profile.release.package.tree-sitter-typescript]
+opt-level = 1
+
+# tokenizers 0.22.2 with a compact unigram trie (see vendor/tokenizers/src/models/unigram/trie.rs).
+[patch.crates-io]
+tokenizers = { path = "vendor/tokenizers" }
+
+[target.'cfg(windows)'.dependencies]
+# What `daemon up`, `stop` and `status` need to start a detached server and judge a pid, and the server's own memory read.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }

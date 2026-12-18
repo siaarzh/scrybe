@@ -1,0 +1,88 @@
+name: Rust
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install protoc (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install protoc (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Install protoc (Windows)
+        if: runner.os == 'Windows'
+        run: choco install protoc --no-progress -y
+
+      - name: Cache cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-
+
+      - name: Build
+        run: cargo build --locked --workspace --bins
+
+      - name: Unit tests
+        run: cargo test --locked --workspace --lib --bins
+
+      - name: Memory reading against vm_stat
+        if: runner.os == 'macOS'
+        run: cargo test --locked --bin scrybe-rs macos_memory_matches_vm_stat -- --nocapture
+
+      - name: Contract suite
+        run: |
+          T="$(pwd)/target/debug"
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then T="$(cygpath -m "$T")"; EXT=".exe"; fi
+          export SCRYBE_CONTRACT_BUILD=rust
+          export SCRYBE_CONTRACT_SERVER="[\"$T/scrybe-rs$EXT\",\"serve\"]"
+          export SCRYBE_CONTRACT_CLI="[\"$T/scrybe-rs$EXT\"]"
+          export SCRYBE_CONTRACT_RELAY="[\"$T/scrybe-relay$EXT\"]"
+          node --test --test-reporter=spec contract/contract.test.mjs
