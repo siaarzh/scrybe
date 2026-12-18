@@ -267,7 +267,6 @@ pub fn resolve_embedding(source: &Source) -> Result<EmbedConfig> {
     })
 }
 
-/// `configuredEmbeddingStatus`, for a config.json setup.
 /// Refuses work that would embed when the embedding setup in config.json can't be resolved.
 pub fn embedding_gate() -> anyhow::Result<()> {
     let status = embedding_status();
@@ -277,6 +276,7 @@ pub fn embedding_gate() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `configuredEmbeddingStatus`, for a config.json setup.
 pub fn embedding_status() -> Value {
     let failed = |message: String| serde_json::json!({ "config_present": true, "code_provider_type": "", "code_model": "", "text_provider_type": "", "text_model": "", "api_key_present": false, "config_error": true, "config_error_message": message, "credential_error_message": null });
     let cfg = match presets::read_scrybe_config() {
