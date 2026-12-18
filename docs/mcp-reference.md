@@ -77,7 +77,7 @@ The states mean: `complete` is up to date; `stale` is behind the branch or its t
 
 ### `doctor`
 
-Run a full scrybe health check and return a structured report. Covers install integrity, Node version, `DATA_DIR`, embedding provider config and auth, data integrity (schema version, LanceDB tables, `branch-tags.db`), registered project freshness, daemon status, git hooks, ticket-source token health (env-var resolution and authenticated probe), fetch-poller sync, and MCP config. Each check includes an optional `remedy` field with actionable fix instructions.
+Run a full scrybe health check and return a structured report. Covers install integrity, `DATA_DIR`, embedding provider config and auth, data integrity (schema version, LanceDB tables, `branch-tags.db`), registered project freshness, daemon status, git hooks, ticket-source token health (env-var resolution and authenticated probe), fetch-poller sync, and MCP config. Each check includes an optional `remedy` field with actionable fix instructions.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -90,7 +90,7 @@ Run a full scrybe health check and return a structured report. Covers install in
 | `schemaVersion` | 1 | Report format version |
 | `generatedAt` | string | ISO timestamp |
 | `scrybeVersion` | string | Scrybe version |
-| `platform` | string | OS and Node version string |
+| `platform` | string | Operating system, e.g. `linux / native` |
 | `checks` | `CheckResult[]` | Ordered list of check results |
 | `summary` | object | `{ ok, warn, fail, skip }` counts |
 | `healthy` | boolean | `true` when there are no `fail`-status checks |
@@ -157,39 +157,32 @@ Configure scrybe embedding providers and enqueue an initial index of all registe
 
 ## Deployment modes
 
-Scrybe supports two MCP deployment modes:
-
-### Shim mode (recommended)
+### Stdio relay (default)
 
 Command: `scrybe mcp`
 
-The MCP entrypoint is a thin stdio↔HTTP shim that communicates with the daemon via HTTP. Heavy modules (embedder, LanceDB, tree-sitter, sharp, watcher) run in the daemon process, not in-process. Cold-boot time is sub-second.
+Each MCP client starts `scrybe mcp`, a small native relay. It answers the MCP handshake itself and carries every tool call over HTTP on `127.0.0.1` to one shared daemon, which holds the index and the embedding model. If no daemon is running, the relay starts one on the first call (unless `SCRYBE_NO_AUTO_DAEMON=1`), and it finds the daemon again after a restart. While the daemon is unreachable it lists three offline tools, `status`, `doctor` and `init`, and switches to the full tool list once the daemon answers.
 
-**Requires:** `scrybe daemon install` to set up autostart. The daemon must be running before MCP probes.
+The relay itself takes about 2–3 MB of memory when the client starts the binary directly. A config that starts it through `npx` or the `scrybe` npm command also keeps npm's and Node's launcher processes running for the session.
 
 **Setup:**
 
 ```bash
-# One-time setup
 npm install -g scrybe-cli
-scrybe daemon install
+scrybe daemon install   # optional: keep the daemon running at login
 
 # MCP config (Claude Code, Cursor, Cline, etc.)
 "command": "scrybe",
 "args": ["mcp"]
 ```
 
-### In-process mode (deprecated)
+Or, with no global install: `"command": "npx", "args": ["-y", "scrybe-cli@latest", "mcp"]`.
 
-Command: `scrybe mcp --legacy-in-process`
-
-Loads all modules (embedder, LanceDB, etc.) in the MCP process itself. No background daemon. Boot time is ~8–10 seconds (will be slower on slow networks or systems). **Deprecated as of v0.33.0 — will be removed in v0.34.0.**
-
-Only use this if you do not want a background daemon (e.g., CI scripts, sandboxed environments).
+The in-process mode of earlier versions (`scrybe mcp --legacy-in-process`) was removed in 1.0.
 
 ### MCP over HTTP
 
-The daemon can serve as a remote MCP endpoint over HTTP, useful for containerized or remote clients that cannot spawn the stdio shim. This mode is **off by default**; enable it with `SCRYBE_DAEMON_MCP_HTTP=1` (or `true`) in the daemon's environment or in `<DATA_DIR>/.env`. When disabled, `/mcp` answers `404 Not Found`. When enabled, it speaks the standard MCP Streamable HTTP protocol without any session management or state — each `POST` request to `/mcp` builds a fresh transport and handler, makes one JSON-RPC call, and returns the result.
+The daemon can serve as a remote MCP endpoint over HTTP, useful for containerized or remote clients that cannot start the stdio relay. This mode is **off by default**; enable it with `SCRYBE_DAEMON_MCP_HTTP=1` (or `true`) in the daemon's environment or in `<DATA_DIR>/.env`. When disabled, `/mcp` answers `404 Not Found`. When enabled, it speaks the standard MCP Streamable HTTP protocol without any session management or state — each `POST` request to `/mcp` builds a fresh transport and handler, makes one JSON-RPC call, and returns the result.
 
 **Setup:**
 

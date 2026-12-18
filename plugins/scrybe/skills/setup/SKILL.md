@@ -60,7 +60,7 @@ Each check in `checks[]` has:
 
 Surface any `fail` checks to the user with their `remedy` text. If all `fail` checks are in the `"Daemon"` section only, those will clear automatically once `init` starts the daemon — proceed to Step 3.
 
-If there are `fail` checks outside `"Daemon"` (e.g. bad API key, missing Node version), address those with the user before calling `init`.
+If there are `fail` checks outside `"Daemon"` (e.g. bad API key, missing onnxruntime library), address those with the user before calling `init`.
 
 ---
 

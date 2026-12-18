@@ -4,70 +4,71 @@
 
 If you're planning a new feature or a behaviour change, please open an issue first so the design can be agreed before code is written. You don't need one for a typo fix, an obvious bug fix, or a small documentation correction — just send the pull request.
 
-## Running tests locally
+## Where the code lives
+
+From 1.0, scrybe is written in Rust. Everything is under `rust/`, one Cargo workspace:
+
+| Path | What it is |
+|---|---|
+| `rust/src/` | The `scrybe-rs` binary: command line, daemon (HTTP server, job queue, watchers, pollers), indexing, chunking, embedding, search, storage, onboarding and `doctor`. One module per area. |
+| `rust/relay/` | `scrybe-relay`, the small process an MCP client starts (`scrybe mcp`). It carries tool calls to the shared daemon and starts the daemon when it is missing. Also built into `scrybe-rs` as a library. |
+| `rust/contract/` | The contract suite: black-box tests that drive a build through MCP and the command line. See its `README.md`. |
+| `rust/npm/assemble.mjs` | Lays out the npm packages: the `scrybe-cli` launcher and one package per platform holding the binaries. |
+| `rust/vendor/tokenizers/` | A vendored copy of the `tokenizers` crate with a smaller in-memory vocabulary. |
+| `plugins/scrybe/` | The Claude Code plugin (skills and the search guard hook, plain Node.js). |
+
+The TypeScript `src/` and `tests/` folders hold the 0.x build, which no longer ships and may be deleted in a later release.
+
+## Building
+
+You need:
+
+- Rust 1.92 or newer (`rustup toolchain install stable`).
+- `protoc`, the Protocol Buffers compiler, which LanceDB's build needs (`apt install protobuf-compiler`, `brew install protobuf`, or `choco install protoc`).
+- Node.js 22 to run the contract suite.
 
 ```bash
-npm ci
-npm run build
-npm test
+cd rust
+cargo build --release --workspace --bins
 ```
 
-Tests run offline — no API keys or network access needed. Model weights are downloaded once and cached by `@xenova/transformers` under `node_modules/@xenova/transformers/.cache/` (~23 MB). The test sidecar imports `pipeline` directly, so it uses the package's own cache location rather than the one production code pins (`${DATA_DIR}/models`, or `SCRYBE_MODEL_CACHE_DIR` if you set it).
+The binaries land in `rust/target/release/` (`scrybe-rs` and `scrybe-relay`). The first build compiles LanceDB, onnxruntime bindings and the tree-sitter grammars and takes a while; `.cargo/config.toml` limits it to two parallel jobs so it doesn't swamp a small machine (set `CARGO_BUILD_JOBS` to change that). By default the build downloads and links a static onnxruntime. The release packages for Linux and Intel Macs instead build with `--features ort-dynamic` and ship Microsoft's onnxruntime library beside the binary; such a build finds it there or through `ORT_DYLIB_PATH`.
 
-## How the test setup works
+Point a scratch data directory at a build you're testing so it never touches your real index:
 
-### Local embedder sidecar
-
-`tests/local-embedder.ts` is a minimal HTTP server that speaks the OpenAI embeddings protocol (`POST /v1/embeddings`). It loads `Xenova/all-MiniLM-L6-v2` (384-dim, pure-WASM ONNX) and returns real embeddings — no mocking.
-
-Vitest's `globalSetup` (`tests/setup.ts`) spawns it as a child process, polls `/health` until the model is warm, then writes the sidecar's port to a temp file. All test files read that temp file via `tests/helpers/sidecar.ts`.
-
-The sidecar supports `encoding_format: "base64"` (required by OpenAI SDK v4 defaults) and `SCRYBE_SIDECAR_INJECT_429=N` for retry testing.
-
-### Per-test isolation
-
-`tests/isolate.ts` runs as Vitest `setupFiles` (once per test file). In `beforeEach` it:
-1. Creates a fresh `mkdtemp` directory and sets `SCRYBE_DATA_DIR` to it
-2. Points `SCRYBE_CODE_EMBEDDING_BASE_URL` at the shared sidecar
-3. Calls `vi.resetModules()` so `src/config.ts` re-evaluates env vars for the next test
-
-Test helpers (`tests/helpers/`) use **dynamic imports** for all `src/` modules. This ensures each test gets a fresh module instance that reads the correct `SCRYBE_DATA_DIR`.
-
-### Why `fileParallelism: false`?
-
-LanceDB writes to disk under `SCRYBE_DATA_DIR`. Tests run in the same process but LanceDB holds file locks. Running test files in parallel caused lock contention — disabling parallel execution is simpler than per-test sharding.
-
-## Adding a new test
-
-1. Import helpers from `tests/helpers/` (never import `src/` directly with static imports)
-2. Use `cloneFixture("sample-repo")` + `createTempProject(...)` to get an isolated repo + project
-3. Use `sentinel()` to create unique tokens for BM25-reliable assertions
-4. Clean up with `afterEach` calling `fixture.cleanup()` and `project.cleanup()`
-
-Example:
-```ts
-import { cloneFixture } from "./helpers/fixtures.js";
-import { createTempProject } from "./helpers/project.js";
-import { runIndex } from "./helpers/index-wait.js";
-import { search } from "./helpers/search.js";
-import { sentinel } from "./helpers/sentinel.js";
-
-it("my test", async () => {
-  const fixture = await cloneFixture("sample-repo");
-  const project = await createTempProject({ rootPath: fixture.path });
-  try {
-    const token = sentinel("my-test");
-    // ... write file with token, index, search ...
-  } finally {
-    await project.cleanup();
-    await fixture.cleanup();
-  }
-});
+```bash
+SCRYBE_DATA_DIR=/tmp/scrybe-dev SCRYBE_NO_AUTO_DAEMON=1 rust/target/release/scrybe-rs status
 ```
 
-## When a test fails
+## Running tests
 
-- **Sidecar startup timeout**: model download blocked by network. Run `npm test` once on a connected machine to cache the model, then offline runs work.
-- **Dimension mismatch**: sidecar returned wrong embedding size. Check `SCRYBE_CODE_EMBEDDING_DIMENSIONS` env var vs actual model output.
-- **LanceDB lock errors**: another test is holding a table lock. `fileParallelism: false` prevents this in CI, but manually running individual test files in parallel can cause it.
-- **"close timed out"**: LanceDB's native addon holds an event loop ref — this is cosmetic, tests still exit with code 0.
+Unit tests:
+
+```bash
+cd rust
+cargo test --workspace --lib --bins
+```
+
+Contract suite, against a debug or release build:
+
+```bash
+T=$(pwd)/rust/target/debug
+SCRYBE_CONTRACT_BUILD=rust \
+SCRYBE_CONTRACT_SERVER="[\"$T/scrybe-rs\",\"serve\"]" \
+SCRYBE_CONTRACT_CLI="[\"$T/scrybe-rs\"]" \
+SCRYBE_CONTRACT_RELAY="[\"$T/scrybe-relay\"]" \
+node --test rust/contract/contract.test.mjs
+```
+
+The suite uses a throwaway git repo, a throwaway data directory and a fake embedding endpoint, so it needs no model download and no network. It is large; on a small machine run the part you changed with `--test-name-pattern`. A few tests skip when an optional input is missing (see `rust/contract/README.md`).
+
+Tests that change behaviour a user can see belong in the contract suite; pure logic (chunk ids, ranking, parsing) gets a unit test next to the code.
+
+## CI
+
+Two GitHub Actions workflows run on pushes:
+
+- **Rust** builds in debug mode and runs the unit tests and the contract suite on Linux, Windows and macOS.
+- **Rust package** builds the release binaries for every platform (Linux in an Ubuntu 22.04 container, failing if a binary needs a newer glibc), packs and unpacks each into an empty folder, downloads the real model, indexes and searches a small repo, runs the contract suite on the unpacked copy, then assembles the npm packages and installs them on each system. The Intel Mac job is the slow one, about two and a half hours.
+
+Releases are described in [RELEASING.md](RELEASING.md).

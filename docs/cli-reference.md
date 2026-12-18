@@ -29,13 +29,13 @@ MCP auto-registration detects and offers to update: **Claude Code** (`~/.claude.
 
 ### `doctor`
 
-One-shot diagnostics. Checks: install integrity (landmark deps resolvable), DATA_DIR, Node version, npm global-install dir writability (POSIX), provider config and auth (live test embedding), embedding dimensions match, schema version, projects.json integrity, LanceDB directory, branch-tags.db, per-source last-indexed and chunk count, daemon pidfile and HTTP health, always-on install state (skip-level recommendation when not installed), git hook presence, ticket-source token health (env-var resolution and authenticated probe), reserved TCP port ranges (Windows), and MCP configuration for Claude Code and Cursor.
+One-shot diagnostics. Checks: install integrity (the onnxruntime library beside the binary, where the platform ships one), DATA_DIR, npm global-install dir writability (POSIX), provider config and auth (live test embedding), embedding dimensions match, schema version, projects.json integrity, LanceDB directory, branch-tags.db, per-source last-indexed and chunk count, daemon pidfile and HTTP health, always-on install state (skip-level recommendation when not installed), git hook presence, ticket-source token health (env-var resolution and authenticated probe), reserved TCP port ranges (Windows), and MCP configuration for Claude Code and Cursor.
 
 | Flag | Description |
 |------|-------------|
 | `--json` | Output a stable `DoctorReport` JSON object (schemaVersion: 1) for machine consumption |
 | `--strict` | Exit code 1 on warnings as well as failures |
-| `--repair` | If a half-extracted `npx` install is detected, runs `npm install` inside the npx workspace and re-execs the original command. Otherwise scans all indexed sources for corruption and offers to rebuild them interactively (estimated token cost shown before confirmation). |
+| `--repair` | Scans all indexed sources for corruption and offers to rebuild them interactively (estimated token cost shown before confirmation). If the onnxruntime library is missing it stops and prints the reinstall command instead. |
 
 ```bash
 scrybe doctor
@@ -77,13 +77,12 @@ On macOS and Linux, `scrybe doctor` checks whether the directory that would rece
 
 #### Install integrity
 
-`scrybe doctor` runs a `createRequire`-based landmark check across heavy dependencies (`@xenova/transformers`, `sharp`, `@lancedb/lancedb`, `apache-arrow`, `@modelcontextprotocol/sdk`, `@parcel/watcher`, `tree-sitter`) before any other check. Detects half-extracted `npx -y` installs that npm aborted mid-reify (e.g. when Claude Code's MCP probe SIGTERMed the install before it finished):
+On Linux and Intel Macs the onnxruntime library ships as a file beside the scrybe binary; on Windows and Apple-silicon Macs it is built in.
 
 | Row ID | Typical status | Meaning |
 |--------|---------------|---------|
-| `env.install_integrity` | `ok` / `warn` | `warn` = one or more landmark deps cannot be resolved. The remedy points at `scrybe doctor --repair`, which runs `npm install` inside the half-extracted npx workspace and re-execs. Self-repair is restricted to npx caches (no-op on global installs). |
-
-When detected during MCP startup, `scrybe mcp` completes the MCP `initialize` handshake and registers a structured `scrybe_install_incomplete` tool whose description starts with the recovery command — Claude Code's MCP UI shows the actionable copy-pasteable command in the tool list preview instead of failing with an opaque "Failed to connect."
+| `env.install_integrity` | `ok` / `warn` | `warn` = the onnxruntime library expected beside the binary is missing, so local embedding will fail. The remedy is to reinstall (`npm install -g scrybe-cli`) or to set `ORT_DYLIB_PATH` to an onnxruntime library. |
+| `env.node_version` | `skip` | Always skipped: the native build doesn't run on Node.js. |
 
 ---
 
@@ -754,7 +753,7 @@ The metadata line is omitted when no metadata is available (e.g. non-ticket sour
 
 ### `daemon start`
 
-Start the background daemon. Writes a pidfile at `<DATA_DIR>/daemon.pid`. Exits 1 if a daemon is already running.
+Run the daemon attached to this terminal (use `daemon up` to start it in the background). Writes a pidfile at `<DATA_DIR>/daemon.pid`. Exits 1 if a daemon is already running.
 
 ```bash
 scrybe daemon start
@@ -806,7 +805,7 @@ scrybe status --watch  # live dashboard
 
 ### `daemon restart`
 
-Stop then start the daemon.
+Stop the running daemon, then start a new one attached to this terminal, as `daemon start` does: the command doesn't return until that daemon exits. To switch to a newly installed version, run `scrybe daemon stop` instead and let the next scrybe call or MCP session start the new daemon.
 
 ```bash
 scrybe daemon restart
@@ -832,7 +831,7 @@ Register the daemon as a per-user autostart entry so it starts at login (always-
 - **Linux (systemd)** — `~/.config/systemd/user/scrybe.service` + `systemctl --user enable --now`
 - **Linux (non-systemd)** — `@reboot` line in `crontab`
 
-The autostart entry sets `SCRYBE_DAEMON_KEEP_ALIVE=1` so the daemon disables its idle-shutdown timers.
+The autostart entry runs a script in DATA_DIR (`daemon-autostart.sh` / `.cmd`) that sets `SCRYBE_DAEMON_KEEP_ALIVE=1`, so the daemon disables its idle-shutdown timers, and starts the scrybe binary that ran `daemon install`. Run `daemon install` again after upgrading scrybe; an entry written by a 0.x version keeps starting the old daemon.
 
 | Flag | Required | Description |
 |------|----------|-------------|
@@ -1048,10 +1047,9 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SCRYBE_RERANK` | — | Set `true` to enable reranking. Auto-enabled when Voyage AI is the embedding provider |
-| `SCRYBE_RERANK_PROVIDER` | `http` | `http` (Voyage / custom endpoint) or `local` (in-process cross-encoder, no API key) |
-| `SCRYBE_RERANK_API_KEY` | — | API key for the reranker. Required for `http` reranking; not needed for `local` |
+| `SCRYBE_RERANK_API_KEY` | — | API key for the reranker |
 | `SCRYBE_RERANK_BASE_URL` | auto | Base URL for the reranking API (default: Voyage AI when auto-detected) |
-| `SCRYBE_RERANK_MODEL` | `rerank-2.5` | Reranker model name (local default: `Xenova/ms-marco-MiniLM-L-6-v2`) |
+| `SCRYBE_RERANK_MODEL` | `rerank-2.5` | Reranker model name |
 | `SCRYBE_RERANK_FETCH_MULTIPLIER` | `5` | Fetch this many extra results for reranking |
 | `SCRYBE_RERANK_BLEND_TOP3` | `0.75,0.25` | Retrieval,rerank blend weights for results at original rank ≤ 3 |
 | `SCRYBE_RERANK_BLEND_TAIL` | `0.40,0.60` | Retrieval,rerank blend weights for results at original rank ≥ 11 |
@@ -1063,7 +1061,11 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 | `SCRYBE_INDEX_THREADS` | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; invalid values are ignored with a warning |
 | `SCRYBE_HOST_BRAKE` | `1` | Set `0` to turn off pausing and thread capping everywhere. `scrybe index --no-brake` does the same for one run |
 | `SCRYBE_BRAKE_PARK_RSS_MB` | midpoint of the two daemon RSS ceilings | Own memory (MB) above which a running job parks itself so the daemon can restart and pick it up. A value below `SCRYBE_DAEMON_MAX_RSS_MB` is raised to it; one at or above `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is lowered to just under it. Parking is off when either `SCRYBE_DAEMON_MAX_RSS_MB` or `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is `0` |
-| `SCRYBE_EMBED_WORKER` | `1` | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread, which keeps a second copy of the model in memory for the daemon's life once indexing has run |
+| `SCRYBE_LOCAL_EMBED_TOKEN_BUDGET` | `1024` | Padded token slots in one forward pass of the local model; smaller passes let searches in sooner during indexing and lower the peak |
+| `SCRYBE_EMBED_IDLE_SECS` | `300` | Seconds without use before the daemon unloads the local model; `0` keeps it loaded |
+| `SCRYBE_ORT_ARENA` | unset | onnxruntime memory pool: unset returns it after each call, `0` off, `1` kept for the process |
+
+`SCRYBE_EMBED_WORKER` and `SCRYBE_SCAN_CONCURRENCY` are ignored since 1.0, and `SCRYBE_RERANK_PROVIDER=local` is no longer supported.
 
 ### Daemon and auto-gc
 

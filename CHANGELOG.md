@@ -9,6 +9,53 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ---
 
+## [1.0.0] — 2026-12-18
+
+scrybe is now a native program written in Rust, replacing the Node.js build. Everything you set up carries over: the same npm package `scrybe-cli`, the same `scrybe` command, the same MCP tool names, arguments and results, the same `SCRYBE_*` settings, and the same data directory and on-disk format. No reindex is needed, and MCP configs that run `npx -y scrybe-cli@latest mcp` keep working.
+
+### Upgrading
+
+- In this order: close your MCP clients (Claude Code, Cursor and so on), because a client still running 0.x can start a 0.x daemon again; run `scrybe daemon stop`; then upgrade with `npm install -g scrybe-cli@latest`, or let `npx scrybe-cli@latest` fetch 1.0 on the next start. On Windows a running daemon locks its files, so stopping it first matters for a global install. The next scrybe call or MCP session starts the 1.0 daemon. A 0.x daemon left running keeps serving 1.0 clients, which works but isn't the new server. Don't use `scrybe daemon restart` to switch: it runs the daemon in the foreground and doesn't return to the shell.
+- If you set up the always-on service with `scrybe daemon install`, run `scrybe daemon install` again after upgrading. The old service entry points at the 0.x Node.js files and keeps starting the old daemon.
+- If your data directory was last used by a scrybe older than 0.43, 1.0 refuses it with a message. Run `npx scrybe-cli@0.56 doctor` once to bring it up to date, then use 1.0.
+
+### Going back
+
+- `npx scrybe-cli@0.56` (or `npm install -g scrybe-cli@0.56`) opens the same data directory, including anything 1.0 indexed. Stop the 1.0 daemon first with `scrybe daemon stop`.
+
+### Changed
+
+- `scrybe-cli` is now a small launcher. npm also installs the one prebuilt binary package that matches your system, and the launcher runs it:
+  - `scrybe-cli-linux-x64`
+  - `scrybe-cli-linux-arm64`
+  - `scrybe-cli-darwin-arm64`
+  - `scrybe-cli-darwin-x64`
+  - `scrybe-cli-win32-x64`
+- Installing with `--omit=optional` or `--no-optional` leaves the binary out, and `scrybe` then stops with a message naming the missing package. Reinstall without that flag.
+- Requirements: Node.js 18 or newer, only to run the launcher (0.56 needed 22.13). Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later). macOS runs on Apple silicon and Intel, Windows on x64. An install takes about 250 MB on disk, against about 1.8 GB for 0.56.
+- Memory and speed. Measured on one 16 GB Linux machine with the local `jina-embeddings-v2-base-code` model, one or two runs each, so expect different numbers on other machines:
+  - Daemon on a small index (about 430 chunks): about 32 MB idle against 153 MB, and about 421 MB at its peak while indexing against 949 MB.
+  - Full index of a repository of about 7,000 chunks: about 6,200 s against 12,400 s, with a peak of about 460 MB against 1,130 MB.
+  - Search on that repository: median about 75 ms against 190–270 ms.
+  - The process each MCP client starts is a native relay to the shared daemon, about 2–3 MB when the client starts it directly, against about 100 MB for 0.56's. An `npx` or `scrybe` npm-command entry also keeps npm's and Node's launcher processes running in front of the relay, so those clients save less than that.
+- The local embedding model is unloaded after 5 minutes without use and loads again on the next search or index, which then takes about half a second longer. `SCRYBE_EMBED_IDLE_SECS` sets the wait in seconds; `0` keeps the model loaded.
+- Local embedding runs in smaller passes: `SCRYBE_LOCAL_EMBED_TOKEN_BUDGET` now defaults to 1024 (was 4096). Searches made during a large local index wait about a second instead of several, and indexing peaks lower. Combined with the newer onnxruntime, vectors 1.0 stores differ slightly from 0.56's (cosine about 0.99), so result order past the first hit can change on chunks re-embedded by 1.0. Search quality measured the same; a full reindex makes every vector come from 1.0, but it isn't required.
+- Indexing and search share one copy of the local model, and indexing no longer runs in a separate low-priority worker thread. The smaller passes above keep searches answering during a reindex, and the host brake and thread cap work as before. `SCRYBE_EMBED_WORKER` is ignored, and the daemon no longer keeps a second copy of the model.
+- A relay and daemon of different versions now only print a warning and keep working; 0.x refused a different major version.
+- `scrybe doctor` checks for the onnxruntime library shipped beside the binary instead of Node.js packages, and reports the Node.js version check as not applicable. `scrybe doctor --repair` no longer repairs a half-extracted `npx` install; reinstall instead.
+
+### Added
+
+- `SCRYBE_ORT_ARENA` controls onnxruntime's memory pool for the local model: unset returns it after each embedding call, `0` turns it off, `1` keeps it for the life of the process.
+
+### Removed
+
+- The local in-process reranker and `SCRYBE_RERANK_PROVIDER=local`. On the benchmarks run for this release it didn't improve results measurably and cost 14–30 s and over 3 GB of memory per search. Reranking through an HTTP provider (`SCRYBE_RERANK=true` with Voyage AI or `SCRYBE_RERANK_BASE_URL`) is unchanged.
+- `scrybe mcp --legacy-in-process`. `scrybe mcp` always talks to the shared daemon.
+- `SCRYBE_SCAN_CONCURRENCY` is ignored.
+
+---
+
 ## [0.56.0] — 2026-12-09
 
 ### Changed
@@ -74,24 +121,16 @@ Re-release of 0.54.1, which never reached npm: that publish failed and no packag
 
 ---
 
-## [0.53.2] — 2026-10-18
-
-### Changed
-
-- Calling `search_code` on a project that only has knowledge sources now fails with a message that names `search_knowledge`, and `search_knowledge` on a code-only project names `search_code`. Before, the error only said what was missing. The `error_type` is unchanged.
-
----
-
 ## Older releases
 
-For releases v0.53.1 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
+For releases v0.53.2 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
 
 ---
 
-[Unreleased]: https://github.com/siaarzh/scrybe/compare/v0.56.0...HEAD
+[Unreleased]: https://github.com/siaarzh/scrybe/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/siaarzh/scrybe/compare/v0.56.0...v1.0.0
 [0.56.0]: https://github.com/siaarzh/scrybe/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/siaarzh/scrybe/compare/v0.54.2...v0.55.0
 [0.54.2]: https://github.com/siaarzh/scrybe/compare/v0.54.1...v0.54.2
 [0.54.1]: https://github.com/siaarzh/scrybe/compare/v0.54.0...v0.54.1
 [0.54.0]: https://github.com/siaarzh/scrybe/compare/v0.53.2...v0.54.0
-[0.53.2]: https://github.com/siaarzh/scrybe/compare/v0.53.1...v0.53.2

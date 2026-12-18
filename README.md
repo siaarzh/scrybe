@@ -10,10 +10,7 @@
 
 **Self-hosted code memory with semantic search — no API key required, works fully offline.**
 
-Index your repos and knowledge sources into a local vector database and search them by natural language —
-from the CLI or directly inside Claude Code via MCP. A local WASM/ONNX embedder
-(`Xenova/multilingual-e5-small`, ~120 MB on first run) is the default; run `scrybe init` to use Voyage AI,
-OpenAI, or a custom endpoint instead. No Docker — LanceDB runs in-process.
+Index your repos and knowledge sources into a local vector database and search them by natural language — from the CLI or directly inside Claude Code via MCP. A local ONNX embedding model (`Xenova/multilingual-e5-small`, ~120 MB downloaded on first use) is the default; run `scrybe init` to use Voyage AI, OpenAI, or a custom endpoint instead. scrybe is a single native program (written in Rust) with LanceDB built in: no Docker, no separate database.
 
 ## Why scrybe?
 
@@ -34,7 +31,16 @@ npx scrybe-cli@latest init
 The wizard picks an embedding provider, validates any API key, discovers repos, generates `.scrybeignore`
 files, and auto-registers the MCP server in `~/.claude.json` / `~/.cursor/mcp.json`.
 
-**Requirements:** Node.js 22.13+. Windows, Linux, and macOS are all tested in CI on every commit.
+**Requirements:**
+
+- Node.js 18 or newer, only to run the small npm launcher.
+- One of these systems; npm installs the matching prebuilt binary on its own (about 250 MB on disk):
+  - Linux x64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later)
+  - Linux arm64 with glibc 2.35 or newer
+  - macOS on Apple silicon or Intel
+  - Windows x64
+
+Don't install with `--omit=optional` or `--no-optional`: the binary comes as an optional dependency, and without it `scrybe` stops with a message naming the missing package.
 
 ## Claude Code / MCP integration
 
@@ -53,8 +59,9 @@ scrybe daemon install     # optional: keep the daemon running at login (no admin
 }
 ```
 
-Prefer no global install? Use `"command": "npx", "args": ["-y", "scrybe-cli@latest", "mcp"]` (first run
-takes ~10s to install). Credentials go in `<DATA_DIR>/.env` (shown by `scrybe doctor`).
+Prefer no global install? Use `"command": "npx", "args": ["-y", "scrybe-cli@latest", "mcp"]` (the first run downloads the package). Credentials go in `<DATA_DIR>/.env` (shown by `scrybe doctor`).
+
+`scrybe mcp` is a small relay: every MCP client talks through it to one shared background daemon, which holds the index and the model and starts on the first call.
 
 ### MCP tools
 
@@ -77,7 +84,9 @@ Full parameter docs: [docs/mcp-reference.md](docs/mcp-reference.md).
 ```
 Claude Code (any project)
     ↕ MCP stdio
-scrybe daemon  ──►  LanceDB (embedded, in-process)
+scrybe mcp (relay, one per client)
+    ↕ HTTP on 127.0.0.1
+scrybe daemon (one per machine)  ──►  LanceDB (embedded)
                      ├── code_{hash}       ← search_code
                      └── knowledge_{hash}  ← search_knowledge
 ```
@@ -160,10 +169,10 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 
 ## Upgrading & uninstalling
 
-- **Global install:** `scrybe daemon stop --force && npm install -g scrybe-cli` (exit Claude Code first).
-  `--force` is deliberate: a plain `daemon stop` exits non-zero while the daemon finishes an
-  in-flight reindex, which would short-circuit the `&&` and skip the upgrade.
-- **npx users:** upgrades are automatic on each new session.
+- **Global install:** exit Claude Code and other MCP clients first, then `scrybe daemon stop --force && npm install -g scrybe-cli@latest`. `--force` is deliberate: a plain `daemon stop` exits non-zero while the daemon finishes an in-flight reindex, which would short-circuit the `&&` and skip the upgrade.
+- **npx users:** new sessions pick up the latest version. Run `scrybe daemon stop` (or `npx scrybe-cli@latest daemon stop`) so the next session starts the new daemon.
+- **Always-on service:** run `scrybe daemon install` again after an upgrade.
+- **Upgrading from 0.x:** see the 1.0.0 entry in [CHANGELOG.md](CHANGELOG.md). Going back is `npx scrybe-cli@0.56`, which opens the same data directory.
 - **Uninstall:** `scrybe uninstall` reverses everything scrybe writes outside the binary (daemon, MCP
   entries, git-hook blocks, DATA_DIR — with timestamped backups), then `npm uninstall -g scrybe-cli`.
 
@@ -186,7 +195,7 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for running tests locally and adding new ones.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source and running the tests.
 
 ## License
 

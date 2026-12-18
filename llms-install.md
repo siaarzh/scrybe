@@ -4,11 +4,12 @@ This file tells AI coding assistants (Cline, Roo Code, etc.) how to install and 
 
 ## What scrybe is
 
-Self-hosted semantic code search. Indexes git repos into a local LanceDB vector database and exposes `search_code` / `search_knowledge` tools via MCP. Works offline by default (local WASM embedder, no API key required).
+Self-hosted semantic code search. Indexes git repos into a local LanceDB vector database and exposes `search_code` / `search_knowledge` tools via MCP. Works offline by default (local embedding model, no API key required).
 
 ## Prerequisites
 
-- **Node.js 22.13 or later** (`node --version` must report `v22.13.0+`).
+- **Node.js 18 or later** (`node --version`), used only by the npm launcher.
+- **Linux x64 or arm64 with glibc 2.35+** (Ubuntu 22.04, Debian 12 or later), **macOS** (Apple silicon or Intel), or **Windows x64**. npm installs the matching prebuilt binary as an optional dependency: do not pass `--omit=optional` or `--no-optional`.
 - A git repository you want to index.
 
 ## Step 1 — Install globally
@@ -155,7 +156,8 @@ Create a fine-grained personal access token at [github.com/settings/tokens?type=
 | Symptom | Fix |
 |---|---|
 | `scrybe: command not found` | Check `npm bin -g` is on PATH |
-| `scrybe doctor` reports "Node version" fail | Upgrade to Node 22.13 or later |
+| `scrybe: the scrybe-cli-<platform> package is missing` | Reinstall without `--omit=optional` / `--no-optional` |
+| `GLIBC_2.xx not found` on Linux | Needs glibc 2.35+ (Ubuntu 22.04 / Debian 12 or later) |
 | MCP tools don't appear in agent | Reload the host agent after editing the MCP settings file |
 | Indexing hangs on first run | Local embedder downloads ~120 MB — wait for network; subsequent runs are instant |
 | Out-of-disk errors | LanceDB grows with index size; ~1 MB per 100 chunks is typical |

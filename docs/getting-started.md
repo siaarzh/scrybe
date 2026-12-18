@@ -3,11 +3,11 @@
 ## 1. Install
 
 ```bash
-git clone <repo-url>
-cd scrybe
-npm install
-npm run build
+npm install -g scrybe-cli
+scrybe --version
 ```
+
+You need Node.js 18 or newer for the npm launcher, and Linux x64 or arm64 (glibc 2.35+, e.g. Ubuntu 22.04 or Debian 12), macOS (Apple silicon or Intel) or Windows x64. npm installs the prebuilt binary for your system as an optional dependency, so don't pass `--omit=optional`. To build from source instead, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## 2. Configure embedding
 
@@ -100,11 +100,11 @@ Then add to `~/.claude.json` under `mcpServers`:
 }
 ```
 
-Restart Claude Code. The `mcp__scrybe__*` tools become available in all projects. `scrybe mcp` runs as a thin shim that talks HTTP to the daemon — heavy modules (embedder, lancedb, tree-sitter) load once on the daemon side, so cold MCP boot is sub-second.
+Restart Claude Code. The `mcp__scrybe__*` tools become available in all projects. `scrybe mcp` is a small relay that talks HTTP to the shared daemon; the index and the embedding model live only in the daemon, so the relay starts at once.
 
 ### LLM-guided first-run setup over MCP
 
-If you prefer to configure scrybe entirely from within Claude Code (no terminal), the MCP tools support a guided setup flow. On a fresh install or when the daemon is unavailable, the MCP shim serves three lightweight tools (`status`, `doctor`, `init`) even before the daemon is running. You can ask Claude Code to set up scrybe, and it will walk you through the following steps:
+If you prefer to configure scrybe entirely from within Claude Code (no terminal), the MCP tools support a guided setup flow. On a fresh install or when the daemon is unavailable, the MCP relay serves three lightweight tools (`status`, `doctor`, `init`) even before the daemon is running. You can ask Claude Code to set up scrybe, and it will walk you through the following steps:
 
 1. **`status`** — check whether scrybe is already configured and whether the daemon is running.
 2. **`doctor`** — run a full health check and surface any `fail`-status checks with their `remedy` instructions.

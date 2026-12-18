@@ -216,4 +216,4 @@ To guard a tool outside that set — `Read`, `Edit`, `Write`, `Task` — add you
 
 ## Requirements
 
-Node 22.13 or newer, which Scrybe already requires. The hook is deliberately not written in Python: Python 3 is not guaranteed to be present, and on Windows the default `python3` alias opens the Microsoft Store rather than running anything.
+Node.js 18 or newer, which the `scrybe-cli` npm launcher also needs. The hook is deliberately not written in Python: Python 3 is not guaranteed to be present, and on Windows the default `python3` alias opens the Microsoft Store rather than running anything.

@@ -24,6 +24,7 @@ Restart Claude Code after installing to activate.
    ```bash
    npm install -g scrybe-cli
    ```
+   Needs Node.js 18 or newer, which also runs the plugin's search guard hook. From scrybe 1.0 the package runs a native binary for Linux (x64, arm64; glibc 2.35+), macOS or Windows x64, so don't install it with `--omit=optional`.
 2. **At least one project indexed:**
    ```bash
    scrybe init

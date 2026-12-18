@@ -9,20 +9,21 @@ Scrybe can run as a persistent background process that keeps every registered pr
 ```
 scrybe daemon start
         ↓
-src/daemon/main.ts          ← long-running process, pidfile, signal handlers
+server process              ← long-running, pidfile, signal handlers, one per data directory
         ↓
-src/daemon/http-server.ts   ← HTTP API on 127.0.0.1:58451 (fallback port if taken/reserved)
+HTTP API                    ← 127.0.0.1:58451 (fallback port if taken/reserved)
         ↓ events
-@parcel/watcher             ← FS watcher per code source (file changes → reindex)
+file watcher                ← one per code source (file changes → reindex)
 .git/ watcher               ← HEAD / refs changes → branch-switch + commit reindex
-fetch-poller                ← periodic git fetch → pinned-branch SHA delta → reindex
+fetch poller                ← periodic git fetch → pinned-branch SHA delta → reindex
+ticket poller               ← periodic fetch of ticket sources
         ↓ jobs
-src/daemon/queue.ts         ← concurrency-limited job queue (max(1, cpu/2) active)
+job queue                   ← concurrency-limited (max(1, cpu/2) active)
         ↓
-src/indexer.ts              ← same branch-aware indexer used by the CLI
+indexer                     ← same branch-aware indexer the CLI uses
 ```
 
-The daemon is a single-process, multi-project orchestrator. It holds one LanceDB and one SQLite (`branch-tags.db`) connection and serializes writes per project. All runtime data stays in the same `DATA_DIR` as the CLI.
+The daemon is the same `scrybe` binary run as a server: a single-process, multi-project orchestrator. It holds one LanceDB and one SQLite (`branch-tags.db`) connection and serializes writes per project. All runtime data stays in the same `DATA_DIR` as the CLI.
 
 ---
 
@@ -50,7 +51,7 @@ Indexing is deliberately polite: it never assumes it owns the machine. Before ea
 
 **Pruning.** At start and then once a day the daemon deletes finished job records older than 7 days, always keeping the newest 1,000.
 
-**Worker thread.** With a local embedding model, indexing inference runs in a separate worker thread instead of the daemon's main thread, so search stays responsive. The daemon starts one worker the first time it indexes and keeps it until the daemon exits. On Linux the thread runs at the lowest CPU priority (`nice` 19), set before the model loads so its inference threads inherit it; on other platforms it runs at normal priority. The priority is fixed when the worker starts: lowest unless `SCRYBE_HOST_BRAKE=0` is set for the daemon. A `--no-brake` run uses the same worker at the same priority; it lifts the pauses and the thread cap, not the worker's CPU priority. If the worker crashes, the jobs using it fail, and indexing embeds in the main thread until the daemon restarts. Search keeps its own single-thread model session. The cost: once indexing has run, the daemon holds a second copy of each local model indexing has used in memory for the rest of its life, roughly 250–700 MB per model. `SCRYBE_EMBED_WORKER=0` avoids it by running indexing in the main thread.
+**One model for search and indexing.** With a local embedding model, search and indexing share one copy of the model in the daemon. Indexing feeds it in small passes (`SCRYBE_LOCAL_EMBED_TOKEN_BUDGET`, default 1024 token slots), so a search made during a large reindex waits for one pass, about a second, not for the job. After 5 minutes without use the daemon unloads the model and returns its memory (`SCRYBE_EMBED_IDLE_SECS`); the next search or index loads it again. Versions before 1.0 ran indexing in a separate low-priority worker thread with a second copy of the model; 1.0 has no such thread, and `SCRYBE_EMBED_WORKER` is ignored.
 
 ---
 
@@ -122,25 +123,9 @@ The hook line calls the hidden `scrybe daemon kick --project-id myrepo`, which r
 
 ## Autostart on login
 
-> **Note:** `scrybe daemon install`/`uninstall` (autostart management) are not yet implemented. Planned for v0.20+ as part of the "daemon-always-on" initiative.
+`scrybe daemon install` registers the daemon to start at login (always-on mode), with no admin rights; `scrybe daemon uninstall` removes the entry. See [cli-reference.md](cli-reference.md#daemon-install) for the per-platform details.
 
-For now, start the daemon manually or via your OS task scheduler:
-
-```bash
-scrybe daemon start   # foreground — add to OS autostart yourself
-```
-
-### Windows
-
-Uses `schtasks /create /sc ONLOGON /it /rl LIMITED /f`. The `/it` flag allows the task to run interactively without UAC. Falls back to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` if `schtasks` fails.
-
-### macOS
-
-Writes `~/Library/LaunchAgents/com.scrybe.daemon.plist` and runs `launchctl load`. The plist includes `ThrottleInterval: 10` to prevent spin-loops on crash.
-
-### Linux
-
-Writes `~/.config/systemd/user/scrybe.service` and runs `systemctl --user enable --now scrybe`. No `sudo` required for user-scoped services.
+The entry runs a small script in the data directory (`daemon-autostart.sh`, or `daemon-autostart.cmd` on Windows) that sets `SCRYBE_DAEMON_KEEP_ALIVE=1` and starts the scrybe binary that ran `daemon install`. So after upgrading or moving scrybe, run `scrybe daemon install` again. An entry written by a 0.x version points at that version's Node.js files and keeps starting the old daemon until you do. Install from a global install (`npm install -g scrybe-cli`) rather than through `npx`, whose cache npm may clear.
 
 ---
 
@@ -160,7 +145,7 @@ All requests and responses use JSON. `/events` is SSE (`text/event-stream`). Una
 
 ### `GET /status`
 
-Full daemon snapshot — see `DaemonStatus` in `src/daemon/http-server.ts`.
+Full daemon snapshot.
 
 Key fields:
 - `state`: `"hot" | "cold" | "paused"`
@@ -222,7 +207,7 @@ Error responses: `400 invalid_source_type` (non-code source), `404 project_not_f
 The daemon exposes endpoints for MCP communication via two different wire formats:
 
 - `/mcp` — **Streamable HTTP protocol (spec-compliant).** Use this for remote and containerized clients. Enabled with `SCRYBE_DAEMON_MCP_HTTP=1` (or `true`).
-- `/mcp/manifest` and `/mcp/rpc` — **Internal private protocol.** Used by the stdio shim. Not intended for third-party clients.
+- `/mcp/manifest` and `/mcp/rpc` — **Internal private protocol.** Used by the stdio relay (`scrybe mcp`). Not intended for third-party clients.
 
 ### `POST /mcp` (Streamable HTTP)
 
@@ -236,7 +221,7 @@ See the [MCP Reference](./mcp-reference.md#mcp-over-http) for security and setup
 
 ### Internal: `GET /mcp/manifest` and `POST /mcp/rpc`
 
-These are the private wire format used by the stdio shim. Third-party clients should use `/mcp` (above) instead.
+These are the private wire format used by the stdio relay (`scrybe mcp`). Third-party clients should use `/mcp` (above) instead.
 
 #### `GET /mcp/manifest`
 
@@ -270,7 +255,7 @@ Returns the list of available tools and the daemon version.
 }
 ```
 
-**Used by:** MCP shim at `initialize` handshake to fetch the current tool surface and version. Cached per connection lifetime.
+**Used by:** the MCP relay at `initialize` handshake to fetch the current tool surface and version. Cached per connection lifetime.
 
 #### `POST /mcp/rpc`
 
@@ -316,11 +301,11 @@ Dispatch a tool call to the daemon. Request body is a JSON-RPC 2.0 request; resp
 | `-32602` | Invalid params — a required argument is missing/null, an argument is the wrong type or an unknown key, or the handler raised a caller-facing "not found" error. The message names the offending field (with a did-you-mean hint for unknown keys). |
 | `-32603` | Internal error — genuine internal fault (handler threw a non-caller-facing error); the message is masked as `"internal error"` |
 
-**Request ID semantics:** The `id` field echoes back in the response. MCP shim uses this to correlate async tool calls with their results.
+**Request ID semantics:** The `id` field echoes back in the response. The relay uses this to correlate async tool calls with their results.
 
 **Optional `X-Scrybe-Client-Id` header:**
 
-The shim sends an optional header with each `/mcp/rpc` call:
+The relay sends an optional header with each `/mcp/rpc` call:
 
 ```
 X-Scrybe-Client-Id: <hostname>:<pid>:<timestamp>
@@ -330,25 +315,24 @@ Daemon logs this for per-client tracing. Not required, but recommended for debug
 
 #### Version handshake
 
-`initialize` is answered immediately, with no daemon work at all. The version handshake happens later — the first time the tool list is actually needed (a `tools/list`, or a `tools/call` if one arrives first) — and again whenever the shim re-checks a daemon it is not currently being served by. At that point the shim:
+`initialize` is answered immediately, with no daemon work at all. The version handshake happens later — the first time the tool list is actually needed (a `tools/list`, or a `tools/call` if one arrives first) — and again whenever the relay re-checks a daemon it is not currently being served by. At that point the relay:
 1. Fetches `GET /mcp/manifest`
-2. Compares `daemon_version` against shim's `package.json` version (SemVer)
+2. Compares `daemon_version` against its own version (SemVer)
 3. Routes based on version match:
 
-| Daemon vs shim | Shim behavior |
+| Daemon vs relay | Relay behavior |
 |---|---|
-| Exact match | Full tool surface from manifest |
-| MAJOR mismatch (e.g. 0.x vs 1.x) | Refuse: return degraded MCP server with single `scrybe_daemon_unavailable` tool, description front-loads `scrybe daemon restart` |
-| Shim ≥ 0.34.0, daemon < 0.34.0 (lancedb upgrade boundary) | Refuse: serve the same offline 3-tool set (`status`, `doctor`, `init`) as an unavailable daemon — all three run in-process and work normally. Any other tool name returns an error whose description front-loads `scrybe daemon restart --force`. Catches users who upgraded the CLI but didn't restart a daemon still holding the old lancedb native binding. |
-| MINOR or PATCH mismatch | Degrade: expose only the intersection of (shim's known tool names) ∩ (manifest tools), `console.warn` to stderr. Calls to tools missing from the intersection return MCP error `-32601 method not found` |
+| Exact match | Full tool surface from the manifest |
+| Any other difference, MAJOR included (e.g. a 1.0 relay and a 0.56 daemon) | Serve the daemon's full tool list and print one warning to stderr per daemon version. Nothing is refused: the relay is a fixed binary and would otherwise refuse every newer daemon until reinstalled. |
+| Relay ≥ 0.34.0, daemon < 0.34.0 (lancedb upgrade boundary) | Serve only the offline 3-tool set (`status`, `doctor`, `init`), as for an unavailable daemon. Any other tool name returns an error whose description front-loads `scrybe daemon restart --force`. |
 
-**Example:** Shim v0.33.0, daemon v0.32.5 (PATCH mismatch) → warn to stderr, expose tools present in both versions. On next daemon upgrade, the warn goes away.
+**Example:** a 1.0 relay meeting a 0.56 daemon still running from before an upgrade warns once and works. Run `scrybe daemon stop` so the next call starts the 1.0 daemon.
 
 ---
 
 ## DaemonClient (Contract 15)
 
-`src/daemon/client.ts` exports a typed TS client for use by the VS Code extension and test helpers:
+The npm package no longer ships a JavaScript client from 1.0: talk to the HTTP API above directly. Versions before 1.0 exported a typed client from `src/daemon/client.ts`:
 
 ```ts
 import { DaemonClient } from "./src/daemon/client.js";
@@ -385,7 +369,6 @@ client.close(); // abort any open SSE stream
 | `SCRYBE_DAEMON_TICKET_ACTIVE_MS` | `900000` | Ticket-source poll interval when HOT (15 min) |
 | `SCRYBE_DAEMON_TICKET_IDLE_MS` | `3600000` | Ticket-source poll interval when COLD (60 min) |
 | `SCRYBE_DAEMON_NO_TICKET_FETCH` | — | Set to `1` to disable the ticket poller entirely |
-| `SCRYBE_DAEMON_LOG_LEVEL` | `info` | `debug | info | warn | error` |
 | `SCRYBE_DAEMON_FS_DEBOUNCE_MS` | `1500` | FS event debounce (HOT state) |
 | `SCRYBE_DAEMON_GIT_DEBOUNCE_MS` | `300` | Git ref debounce |
 | `SCRYBE_DAEMON_ENV_PASSTHROUGH` | — | Linux only. Extra variable names, comma or space separated, the daemon receives from the process that starts it. See below |
@@ -399,7 +382,7 @@ On Linux the daemon no longer inherits the whole environment of the process that
 - Node, TLS and proxy settings: `NODE_*` except `NODE_AUTH_TOKEN`, `OPENSSL_*`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `UV_THREADPOOL_SIZE`, and `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` in either case;
 - loader settings read at start: `LD_LIBRARY_PATH`, `LD_PRELOAD`, `GLIBC_TUNABLES`, `NIX_LD`, `NIX_LD_LIBRARY_PATH`;
 - library tuning: `MALLOC_*`, `LANCE_*`, `LANCEDB_*`, `HF_*`, `ORT_*`, `ONNXRUNTIME_*`, `NAPI_RS_*`, `TOKIO_*`, `RAYON_*`, `OMP_NUM_THREADS`, `RUST_LOG`, `RUST_BACKTRACE`, `RUST_LIB_BACKTRACE`, `RUST_MIN_STACK`, `UV_USE_IO_URING`, `DEBUG`;
-- npm settings for the daemon's own install repair: `npm_config_*`, except names containing `auth`, `token`, `pass`, `cert` or `key`;
+- npm settings: `npm_config_*`, except names containing `auth`, `token`, `pass`, `cert` or `key`;
 - `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_LOG`, `ELECTRON_RUN_AS_NODE`, `CI`, `WSL_DISTRO_NAME`, `NO_UPDATE_NOTIFIER`.
 
 Within those families, a name that looks like a credential (containing `TOKEN`, `PASSWORD`, `PASSWD`, `SECRET`, `API_KEY`, `ACCESS_KEY` or `PRIVATE_KEY`, such as `HF_TOKEN` or `GIT_TOKEN`) is dropped unless your config references it or it is listed in `SCRYBE_DAEMON_ENV_PASSTHROUGH`. `SCRYBE_*` names are always kept, so `SCRYBE_GITLAB_TOKEN` reaches the daemon. If you download a private or gated embedding model, add `HF_TOKEN` to `SCRYBE_DAEMON_ENV_PASSTHROUGH`.
@@ -441,15 +424,14 @@ External consumers (tray apps, log shippers) can tail this file instead of subsc
 **Daemon won't start — "already running" but no process:**
 The pidfile is stale (process died without cleanup, e.g. SIGKILL). Remove it manually:
 ```bash
-rm "$(node dist/index.js status --project-id any 2>/dev/null | grep dataDir | ...)"
-# or just delete <DATA_DIR>/daemon.pid directly
+# delete <DATA_DIR>/daemon.pid (scrybe doctor prints DATA_DIR)
 ```
 On the next `scrybe daemon start`, a stale pidfile is detected (PID not alive + `/health` fails) and cleaned up automatically.
 
 **Search not updating after file change:**
 - Check `scrybe daemon status` — `watcherHealthy` should be `true` for the project.
 - If `false`, the watcher hit its retry cap. Restart the daemon: `scrybe daemon restart`.
-- Verify `@parcel/watcher` has permission to watch the directory (antivirus / OneDrive on Windows can interfere).
+- Verify the daemon has permission to watch the directory (antivirus / OneDrive on Windows can interfere).
 
 **Pinned branch not being indexed:**
 - Confirm `scrybe branch list --pinned --project-id <id>` shows the branch.
@@ -469,7 +451,7 @@ The `schtasks /it` flag should suppress this. If it still flashes, the fallback 
 
 ```
 File saved in editor
-    → @parcel/watcher emits "update" event for rootPath
+    → the file watcher reports a change under rootPath
     → daemon debounces 1500 ms (HOT) / 7500 ms (COLD)
     → coalesces dirty paths into a Set
     → enqueues incremental reindex job
@@ -485,7 +467,7 @@ Typical latency: **< 5 s** from file save to searchable in HOT state.
 
 ```
 git checkout <branch>
-    → @parcel/watcher emits change on .git/HEAD (and refs/**)
+    → the .git watcher sees a change on .git/HEAD (and refs/**)
     → daemon debounces 300 ms (SCRYBE_DAEMON_GIT_DEBOUNCE_MS)
     → resolveBranchForPath() reads new HEAD; branchChanged=true
     → enqueues incremental reindex job for the project (mode: "incremental")
@@ -506,7 +488,7 @@ The same path also fires on a new commit on the current branch (`branchChanged: 
 
 ## Architecture notes for VS Code extension
 
-- **Spawn pattern:** extension should spawn `scrybe daemon start` detached (`stdio: "ignore"`, `unref()`). Daemon survives VS Code close.
+- **Spawn pattern:** an extension should run `scrybe daemon up` (starts a detached daemon if none is running and returns), or spawn `scrybe daemon start` detached (`stdio: "ignore"`, `unref()`). Daemon survives VS Code close.
 - **Port discovery:** read `<DATA_DIR>/daemon.pid` for the port. Do not fall back to the `SCRYBE_DAEMON_PORT` env var — the daemon may not be bound to it (fallback ports, or a reserved-port failure).
 - **Focus ping:** POST `/kick` (no body) when the VS Code window gains focus to extend the HOT window.
 - **Health check on activation:** if `/health` fails, start the daemon.

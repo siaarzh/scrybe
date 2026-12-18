@@ -64,16 +64,23 @@ Changes apply on the next reindex; existing chunks keep their original boundarie
 
 ## Local embedder (default)
 
-When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe uses an in-process WASM/ONNX model — no API key, no network call after first download.
+When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe runs an ONNX model inside the daemon with onnxruntime — no API key, no network call after first download.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SCRYBE_LOCAL_EMBEDDER` | `Xenova/multilingual-e5-small` | HuggingFace model ID for the local embedder. Set by `scrybe init`. Override to use a different ONNX-compatible model. |
-| `SCRYBE_MODEL_CACHE_DIR` | `${DATA_DIR}/models` | Where local model weights (embedder + reranker) are stored. Override to relocate or share the cache (e.g. across CI runs). |
+| `SCRYBE_MODEL_CACHE_DIR` | `${DATA_DIR}/models` | Where local model weights are stored. Override to relocate or share the cache (e.g. across CI runs). |
+| `SCRYBE_MODEL_REMOTE_HOST` | `https://huggingface.co` | Where local models are downloaded from. Point it at a mirror that serves the same paths. |
+| `SCRYBE_EMBED_IDLE_SECS` | `300` | Seconds without use after which the daemon unloads the local model and returns its memory. The next search or index loads it again, about half a second. `0` keeps the model loaded. |
+| `SCRYBE_LOCAL_EMBED_TOKEN_BUDGET` | `1024` | Padded token slots (rows × padded length) in one forward pass of the local model. Smaller passes let a search slip in between them during indexing and lower the indexing peak. Values below the model's longest input are raised to it. Changing it shifts stored vectors very slightly. |
+| `SCRYBE_ORT_ARENA` | unset | onnxruntime's memory pool for the local model. Unset: kept during each embedding call and returned after it. `0`: no pool. `1`: kept for the life of the process (a little faster, holds the peak). |
+| `SCRYBE_ORT_THREADS` | `2` | Threads a local model session starts with. Indexing sets its own count from the thread budget (see `SCRYBE_INDEX_THREADS`). |
 
 The model is downloaded on first use (~120 MB) and cached under `${DATA_DIR}/models/` (overridable via `SCRYBE_MODEL_CACHE_DIR`). Weights survive reinstalls and npx cache wipes; subsequent runs load from cache.
 
-With the default `SCRYBE_EMBED_WORKER=1`, indexing inference runs in a separate worker thread so search stays responsive. Once indexing has run, the daemon keeps that worker, and a second copy of each local model indexing has used, for the rest of its life: roughly 250–700 MB per model. Set `SCRYBE_EMBED_WORKER=0` to index in the main thread instead and avoid that copy.
+Search and indexing share one copy of the model. Indexing feeds it in small passes (`SCRYBE_LOCAL_EMBED_TOKEN_BUDGET`), so a search made during a large reindex waits about a second at most for its turn rather than for the whole job.
+
+On Linux and Intel Macs the onnxruntime library ships as a file beside the scrybe binary; set `ORT_DYLIB_PATH` to use a different copy. On Windows and Apple-silicon Macs it is built into the binary.
 
 ### Choosing a local model
 
@@ -126,12 +133,12 @@ Used for `ticket` and other knowledge sources. Falls back to the code embedding 
 
 | Variable                       | Default | Description                                                                                                                                                          |
 |--------------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `SCRYBE_SCAN_CONCURRENCY`      | `32`    | Parallel file hash workers during the scan phase. Increase on fast SSDs, decrease if hitting file-handle limits.                                                     |
 | `SCRYBE_EMBED_RETRY_DELAY_MS`  | `5000`  | Initial retry delay (ms) when the embedding API returns a 429. Doubles on each subsequent attempt (up to 5 total). Set to a lower value in test environments.        |
 | `SCRYBE_INDEX_THREADS`         | adaptive | Fix the number of CPU threads the local embedding model uses for indexing. A positive integer; anything else is ignored with a warning. When unset, background indexing uses at most half the cores and a reindex you start yourself uses all of them. |
 | `SCRYBE_HOST_BRAKE`            | `1`     | Set `0` to turn off host-brake pausing and thread capping everywhere. `scrybe index --no-brake` turns it off for a single run. See [daemon.md](daemon.md#background-indexing-and-the-host-brake). |
 | `SCRYBE_BRAKE_PARK_RSS_MB`     | midpoint of `SCRYBE_DAEMON_MAX_RSS_MB` and `SCRYBE_DAEMON_MAX_RSS_HARD_MB` | Own RSS (MB) above which a running job parks itself so the daemon can restart and re-queue it. A value below `SCRYBE_DAEMON_MAX_RSS_MB` is raised to it; one at or above `SCRYBE_DAEMON_MAX_RSS_HARD_MB` is lowered to just under it. Parking is off when either daemon RSS ceiling is `0`. |
-| `SCRYBE_EMBED_WORKER`          | `1`     | Set `0` to run local-model indexing inference in the daemon's main thread instead of the low-priority worker thread, which keeps a second copy of the model in memory for the daemon's life once indexing has run. |
+
+Ignored since 1.0: `SCRYBE_SCAN_CONCURRENCY` and `SCRYBE_EMBED_WORKER`. They are read by 0.x only.
 
 ### `.scrybeignore`
 
@@ -168,20 +175,19 @@ tests/fixtures/
 
 ## Reranking
 
-Optional post-retrieval re-scoring. Use a reranking-capable HTTP provider (e.g. Voyage AI `rerank-2.5`) or the in-process local cross-encoder.
+Optional post-retrieval re-scoring through a reranking-capable HTTP provider (e.g. Voyage AI `rerank-2.5`). The local in-process reranker of 0.x was removed in 1.0: on our benchmarks it didn't improve results measurably and cost 14–30 s and over 3 GB of memory per search.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SCRYBE_RERANK` | `false` | Set to `true` to enable reranking. |
-| `SCRYBE_RERANK_PROVIDER` | `http` | `http` (Voyage / custom endpoint) or `local` (in-process cross-encoder, no API key). |
-| `SCRYBE_RERANK_MODEL` | `rerank-2.5` / `Xenova/ms-marco-MiniLM-L-6-v2` | Reranker model. Default depends on provider; auto-detected for Voyage AI. |
+| `SCRYBE_RERANK_MODEL` | `rerank-2.5` | Reranker model. Auto-detected for Voyage AI; required with `SCRYBE_RERANK_BASE_URL`. |
 | `SCRYBE_RERANK_BASE_URL` | — | Reranker endpoint for non-Voyage HTTP providers. |
-| `SCRYBE_RERANK_API_KEY` | `EMBEDDING_API_KEY` | API key for HTTP reranking (not needed for `local`). |
+| `SCRYBE_RERANK_API_KEY` | `EMBEDDING_API_KEY` | API key for HTTP reranking. |
 | `SCRYBE_RERANK_FETCH_MULTIPLIER` | `5` | Candidate pool = `top_k × multiplier` before reranking. |
 | `SCRYBE_RERANK_BLEND_TOP3` | `0.75,0.25` | Retrieval,rerank weight blend for results at original rank ≤ 3. |
 | `SCRYBE_RERANK_BLEND_TAIL` | `0.40,0.60` | Retrieval,rerank weight blend for results at original rank ≥ 11. |
 
-When using Voyage AI, set only `SCRYBE_RERANK=true` — endpoint and model are auto-detected from `EMBEDDING_BASE_URL`. For a free, no-API-key option on any provider, set `SCRYBE_RERANK=true` and `SCRYBE_RERANK_PROVIDER=local` (downloads `Xenova/ms-marco-MiniLM-L-6-v2`, ~22 MB, on first use). Position-aware blending weights the first-stage rank against the reranker score, interpolating between the top-3 and tail weights above.
+When using Voyage AI, set only `SCRYBE_RERANK=true` — endpoint and model are auto-detected from `EMBEDDING_BASE_URL`. For another HTTP provider, set `SCRYBE_RERANK_BASE_URL` and `SCRYBE_RERANK_MODEL`. `SCRYBE_RERANK_PROVIDER=local` is no longer supported. Position-aware blending weights the first-stage rank against the reranker score, interpolating between the top-3 and tail weights above.
 
 ---
 
@@ -238,21 +244,17 @@ Literal tokens also work but trigger a one-time daemon-start warning — using e
 | `SCRYBE_DAEMON_SHUTDOWN_MAX_WAIT_MS` | `1800000` | Maximum time (ms, default 30min) a graceful shutdown waits for an in-flight reindex to finish before force-exiting. The idle shutdown timers also defer while a reindex is active, so a long index started from the CLI is no longer killed mid-job. Applies only to a user-requested `daemon stop` / signal — not to the daemon's own memory-ceiling restart (see `SCRYBE_DAEMON_RESTART_DRAIN_MS`). |
 | `SCRYBE_DAEMON_RESTART_DRAIN_MS` | `2000` | Maximum time (ms) the daemon waits for in-flight work to finish when it restarts itself after crossing its memory ceiling. Deliberately short so an auto-restart frees memory and becomes reachable again within seconds instead of blocking on the 30-minute graceful-shutdown drain. |
 | `SCRYBE_DAEMON_CGROUP_MAX_MB` | `4096` | Kernel-enforced memory ceiling (MB) applied when the daemon is started, on Linux with a reachable systemd user session. The kernel refuses further memory at request time instead of waiting for the in-process guard to notice. Set to `0` to disable. Keep it above `SCRYBE_DAEMON_MAX_RSS_HARD_MB` so an ordinary over-budget excursion still gets a clean self-restart rather than a kernel OOM kill; a misconfigured value is auto-adjusted upward with a warning rather than blocking daemon startup. |
-| `SCRYBE_LOCAL_EMBED_TOKEN_BUDGET` | `4096` | Total padded token slots (rows x padded sequence length) allowed in one forward pass of the built-in offline embedding model. The model pads every text in a batch to the length of the longest one, so this — not the number of texts — is what sets peak memory. Lower it to trade indexing throughput for a lower ceiling. |
 | `SCRYBE_PHASE_TELEMETRY` | `1` | Whether indexing writes per-phase memory and timing records to `phase-log.jsonl` in the data directory. Each record is written as its phase ends, so a job interrupted partway still leaves a trail. Set to `0` to disable. |
 | `SCRYBE_PHASE_LOG_MAX_BYTES` | `16777216` | Size at which `phase-log.jsonl` rotates. |
 | `SCRYBE_PHASE_LOG_BACKUPS` | `3` | How many rotated phase logs to keep. |
 | `SCRYBE_DAEMON_RSS_GUARD_WATCHDOG_MS` | `120000` | How long (ms) the daemon waits after ordering a memory-ceiling self-restart before concluding it hung and forcing an exit, so a fresh daemon can take over. Values below 90000 are raised to 90000 so the watchdog can never fire on a healthy restart that is merely slow. |
 | `SCRYBE_DAEMON_RSS_GUARD_WATCHDOG_MAX_MS` | `1800000` | Ceiling (ms, default 30 min) on the watchdog window above — it doubles after each consecutive failed restart, capped at this value. |
 | `SCRYBE_DEBUG_INDEXER` | unset | Set to `1` to emit per-batch embedding and write events (`indexer.embed.batch`, `indexer.write.completed`) to `daemon-log.jsonl`. Use when diagnosing chunk dedup or silent re-embed issues. Scan and job-summary events are always logged regardless of this flag. |
-| `SCRYBE_MCP_COLD_START_WAIT_MS` | `15000` | How long the MCP shim waits for the daemon to become reachable before falling back to the offline tools (`status`, `doctor`, `init`). The wait happens lazily, the first time the tool list is actually requested — not at process startup. Set to `0` to disable the wait. Clamped to `MCP_TOOLS_LIST_WAIT_CEILING_MS` (20 seconds, down from a former 60-second ceiling); a larger value has no further effect. Useful when MCP clients request the tool list before the daemon is up (e.g. cold-boot, slow Windows binding loads). |
-| `SCRYBE_MCP_LISTCHANGED_POLL_INTERVAL_MS` | `2000` | While serving the offline tools, how often (ms) the shim re-checks the daemon in the background, so a session that connects and then goes idle can still notice the daemon becoming ready without making another tool call. |
+| `SCRYBE_MCP_COLD_START_WAIT_MS` | `15000` | How long the MCP relay (`scrybe mcp`) waits for the daemon to become reachable before falling back to the offline tools (`status`, `doctor`, `init`). The wait happens lazily, the first time the tool list is actually requested — not at process startup. Set to `0` to disable the wait. Clamped to `MCP_TOOLS_LIST_WAIT_CEILING_MS` (20 seconds, down from a former 60-second ceiling); a larger value has no further effect. Useful when MCP clients request the tool list before the daemon is up (e.g. cold-boot, slow Windows binding loads). |
+| `SCRYBE_MCP_LISTCHANGED_POLL_INTERVAL_MS` | `2000` | While serving the offline tools, how often (ms) the relay re-checks the daemon in the background, so a session that connects and then goes idle can still notice the daemon becoming ready without making another tool call. |
 | `SCRYBE_MCP_LISTCHANGED_POLL_CEILING_MS` | `300000` | Total time (ms, default 5 minutes) the background re-check above keeps running before it gives up. This bounds, rather than guarantees, the self-upgrade: a session that stays completely idle longer than this window stops being watched in the background. It still recovers on its own the next time it makes any tool call — that call re-checks the daemon on demand — so only a session with zero further activity for the whole window is affected. |
 
-On Linux (glibc), the daemon caps `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` in its own
-spawn environment unless you've already set either one — this cuts idle/retained daemon RSS substantially
-after sustained vector scans, at no cost to indexing correctness. No-op on Windows/musl. Set
-`MALLOC_ARENA_MAX` yourself before starting the daemon if you want a different value.
+On Linux (glibc), the daemon caps `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` in its own spawn environment unless you've already set either one — this cuts idle/retained daemon RSS after sustained vector scans, at no cost to indexing correctness. No effect on macOS or Windows. Set `MALLOC_ARENA_MAX` yourself before starting the daemon if you want a different value.
 
 ---
 
