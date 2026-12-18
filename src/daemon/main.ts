@@ -37,6 +37,7 @@ let shutdownCalled = false;
 let _respawnOwed = false;
 let _lifecycle: LifecycleManager | null = null;
 let _logWrite: ((line: string) => void) | null = null;
+let _logFlush: (() => Promise<void>) | null = null;
 let _stopBuildIntegrityCheck: (() => void) | null = null;
 let _stopJobPrune: (() => void) | null = null;
 
@@ -279,6 +280,7 @@ async function shutdown(signal: string, opts?: {
   }
   if (spawnLock?.outcome === "acquired") releaseSpawnLock();
 
+  await _logFlush?.();
   process.exit(0);
 }
 
@@ -464,6 +466,11 @@ export async function runDaemon(): Promise<void> {
   rotateIfNeeded(logPath);
   const logStream = createWriteStream(logPath, { flags: "a" });
   _logWrite = (line) => { try { logStream.write(line); } catch { /* ignore */ } };
+  // process.exit() drops queued stream writes, so shutdown drains the log first.
+  _logFlush = () => new Promise<void>((resolve) => {
+    const cap = setTimeout(resolve, 1000);
+    try { logStream.end(() => { clearTimeout(cap); resolve(); }); } catch { clearTimeout(cap); resolve(); }
+  });
 
   const lifecycle = new LifecycleManager({ getActiveReindexCount });
   _lifecycle = lifecycle;
