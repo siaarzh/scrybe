@@ -686,10 +686,15 @@ jobs:
         working-directory: ${{ runner.temp }}/try
         run: |
           unset SCRYBE_DATA_DIR SCRYBE_NO_AUTO_DAEMON
-          npx --no-install scrybe daemon up
+          # `daemon up` starts nothing in a container, by design.
+          if [ -e /.dockerenv ]; then npx --no-install scrybe daemon start > "$RUNNER_TEMP/default-dir.log" 2>&1 & else npx --no-install scrybe daemon up; fi
           WANT="$(node -p "require('./node_modules/scrybe-cli/package.json').version")"
-          STATUS="$(npx --no-install scrybe daemon status)"
-          echo "$STATUS" | grep -q "\"version\":\"$WANT\"" || { echo "no $WANT server runs in the default data directory: $STATUS"; exit 1; }
+          for i in $(seq 30); do
+            STATUS="$(npx --no-install scrybe daemon status 2>&1 || true)"
+            echo "$STATUS" | grep -q "\"version\":\"$WANT\"" && break
+            sleep 1
+          done
+          echo "$STATUS" | grep -q "\"version\":\"$WANT\"" || { cat "$RUNNER_TEMP/default-dir.log" 2>/dev/null || true; echo "no $WANT server runs in the default data directory: $STATUS"; exit 1; }
           npx --no-install scrybe daemon stop
 
       - name: Search through the launcher
