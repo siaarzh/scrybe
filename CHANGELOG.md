@@ -7,6 +7,10 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 
 ## [Unreleased]
 
+---
+
+## [1.0.1] — 2026-12-22
+
 ### Fixed
 
 - 1.0.0 refused to index or start its daemon in the default data directory ("refusing to write to …: this build only indexes a scratch data dir"), so it only worked with `SCRYBE_DATA_DIR` set to another folder. The default directory works again.
@@ -113,28 +117,16 @@ Re-release of 0.54.1, which never reached npm: that publish failed and no packag
 
 ---
 
-## [0.54.0] — 2026-11-09
-
-### Added
-
-- The local provider now offers `jinaai/jina-embeddings-v2-base-code` (768 dimensions), a code-trained model that runs on your machine. Add it as a local preset and reindex to use it. It understands English and code only, so searches written in other languages do worse than with the default model. See `docs/configuration.md` for the trade-offs.
-
-### Security
-
-- The image library pulled in by the local embedding stack (`sharp`) is now forced to 0.35.5, which bundles a patched librsvg (CVE-2026-96889). scrybe never decodes images, so the vulnerable code wasn't reachable, but installs no longer ship it. The older copy also downloaded native binaries during `npm install`; the new one doesn't, so about 45 helper packages drop out of the install.
-
----
-
 ## Older releases
 
-For releases v0.53.2 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
+For releases v0.54.0 and earlier, see [GitHub Releases](https://github.com/siaarzh/scrybe/releases) (auto-generated from git tags).
 
 ---
 
-[Unreleased]: https://github.com/siaarzh/scrybe/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/siaarzh/scrybe/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/siaarzh/scrybe/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/siaarzh/scrybe/compare/v0.56.0...v1.0.0
 [0.56.0]: https://github.com/siaarzh/scrybe/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/siaarzh/scrybe/compare/v0.54.2...v0.55.0
 [0.54.2]: https://github.com/siaarzh/scrybe/compare/v0.54.1...v0.54.2
 [0.54.1]: https://github.com/siaarzh/scrybe/compare/v0.54.0...v0.54.1
-[0.54.0]: https://github.com/siaarzh/scrybe/compare/v0.53.2...v0.54.0
