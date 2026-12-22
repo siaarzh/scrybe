@@ -16,6 +16,7 @@ use lancedb::{connect, Connection, DistanceType, Table};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -47,6 +48,8 @@ pub fn escape_sql(v: &str) -> String {
 pub struct Store {
     db: OnceCell<Connection>,
     tables: Mutex<HashMap<String, Table>>,
+    /// Counts evictions, so an open that began before one doesn't put its old handle back.
+    evictions: AtomicU64,
     has_vector_index: Mutex<HashMap<String, bool>>,
     health: Mutex<HashMap<String, (Health, Instant)>>,
     pub settings: Settings,
@@ -290,7 +293,7 @@ pub(crate) fn knowledge_schema(dimensions: i32) -> Arc<Schema> {
 
 impl Store {
     pub fn new(settings: Settings) -> Self {
-        Store { db: OnceCell::new(), tables: Mutex::default(), has_vector_index: Mutex::default(), health: Mutex::default(), settings }
+        Store { db: OnceCell::new(), tables: Mutex::default(), evictions: AtomicU64::new(0), has_vector_index: Mutex::default(), health: Mutex::default(), settings }
     }
 
     async fn conn(&self) -> Result<&Connection> {
@@ -309,17 +312,31 @@ impl Store {
     }
 
     pub async fn open(&self, name: &str) -> Result<Option<Table>> {
-        if let Some(t) = self.tables.lock().unwrap().get(name) {
-            return Ok(Some(t.clone()));
-        }
-        match self.conn().await?.open_table(name).execute().await {
-            Ok(t) => {
-                self.tables.lock().unwrap().insert(name.to_string(), t.clone());
-                Ok(Some(t))
+        loop {
+            let evictions = self.evictions.load(Ordering::SeqCst);
+            if let Some(t) = self.tables.lock().unwrap().get(name) {
+                return Ok(Some(t.clone()));
             }
-            Err(lancedb::Error::TableNotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
+            match self.conn().await?.open_table(name).execute().await {
+                Ok(t) => {
+                    if let Some(t) = self.remember(name, t, evictions) {
+                        return Ok(Some(t));
+                    }
+                }
+                Err(lancedb::Error::TableNotFound { .. }) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
         }
+    }
+
+    /// Caches a handle just opened, unless one is there already: a handle stays at the version it opened, and only
+    /// the cached one sees this process's writes. None when an eviction came after `evictions` was read.
+    fn remember(&self, name: &str, table: Table, evictions: u64) -> Option<Table> {
+        let mut tables = self.tables.lock().unwrap();
+        if self.evictions.load(Ordering::SeqCst) != evictions {
+            return None;
+        }
+        Some(tables.entry(name.to_string()).or_insert(table).clone())
     }
 
     /// Mirrors `vectorIndexPresent`, including the on-disk check: a manifest entry can outlive its dir.
@@ -407,7 +424,9 @@ impl Store {
     }
 
     fn evict(&self, name: &str) {
-        self.tables.lock().unwrap().remove(name);
+        let mut tables = self.tables.lock().unwrap();
+        self.evictions.fetch_add(1, Ordering::SeqCst);
+        tables.remove(name);
     }
 
     /// `writeWithRetry` on a table that exists; nothing to do on one that doesn't.
@@ -469,7 +488,7 @@ impl Store {
 
     /// `dropTable`: the table, a directory Lance may leave behind, and its sidecar.
     pub async fn drop_table(&self, name: &str) -> Result<()> {
-        self.tables.lock().unwrap().remove(name);
+        self.evict(name);
         self.has_vector_index.lock().unwrap().remove(name);
         self.invalidate_health(name);
         let _ = self.conn().await?.drop_table(name, &[]).await;
@@ -674,7 +693,7 @@ impl Store {
         })
         .await?;
         self.has_vector_index.lock().unwrap().remove(name);
-        self.tables.lock().unwrap().remove(name);
+        self.evict(name);
         Ok(())
     }
 
@@ -780,7 +799,7 @@ impl Store {
 
     /// Drops the table and nothing else: its sidecar stays.
     pub async fn drop_lance_table(&self, name: &str) -> Result<()> {
-        self.tables.lock().unwrap().remove(name);
+        self.evict(name);
         self.has_vector_index.lock().unwrap().remove(name);
         self.invalidate_health(name);
         Ok(self.conn().await?.drop_table(name, &[]).await?)
@@ -834,5 +853,27 @@ mod tests {
             .await;
             assert_eq!((n.get(), gone.get(), result.is_ok()), (calls, evictions, ok), "{errors:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_open_neither_replaces_the_writers_handle_nor_survives_an_eviction() {
+        let dir = std::env::temp_dir().join(format!("scrybe-late-open-{}", std::process::id()));
+        let store = Store::new(Settings::from_env());
+        store.db.set(connect(&dir.to_string_lossy()).execute().await.unwrap()).ok().unwrap();
+        let conn = store.conn().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let writer = conn.create_empty_table("t", schema.clone()).execute().await.unwrap();
+        let late = conn.open_table("t").execute().await.unwrap();
+        writer.add(RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()).execute().await.unwrap();
+        assert_eq!(late.count_rows(None).await.unwrap(), 0);
+        store.tables.lock().unwrap().insert("t".into(), writer);
+
+        assert_eq!(store.remember("t", late.clone(), 0).unwrap().count_rows(None).await.unwrap(), 1);
+        assert_eq!(store.count_rows("t").await.unwrap(), 1);
+
+        store.evict("t");
+        assert!(store.remember("t", late, 0).is_none());
+        assert_eq!(store.count_rows("t").await.unwrap(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

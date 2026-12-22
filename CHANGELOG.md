@@ -14,6 +14,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic V
 ### Fixed
 
 - 1.0.0 refused to index or start its daemon in the default data directory ("refusing to write to …: this build only indexes a scratch data dir"), so it only worked with `SCRYBE_DATA_DIR` set to another folder. The default directory works again.
+- Searching a source while it was being indexed for the first time could leave it looking empty until its next change or a daemon restart.
 
 ---
 
