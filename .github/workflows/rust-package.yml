@@ -682,6 +682,16 @@ jobs:
           set -e
           [ "$CODE" = 1 ] || { echo "a failing command exited $CODE through the launcher, expected 1"; exit 1; }
 
+      - name: Run the server in the default data directory
+        working-directory: ${{ runner.temp }}/try
+        run: |
+          unset SCRYBE_DATA_DIR SCRYBE_NO_AUTO_DAEMON
+          npx --no-install scrybe daemon up
+          WANT="$(node -p "require('./node_modules/scrybe-cli/package.json').version")"
+          STATUS="$(npx --no-install scrybe daemon status)"
+          echo "$STATUS" | grep -q "\"version\":\"$WANT\"" || { echo "no $WANT server runs in the default data directory: $STATUS"; exit 1; }
+          npx --no-install scrybe daemon stop
+
       - name: Search through the launcher
         if: matrix.search
         working-directory: ${{ runner.temp }}/try
@@ -698,6 +708,14 @@ jobs:
           OUT="$(npx --no-install scrybe search code -P npm-check --top-k 2 "parse command line arguments")"
           echo "$OUT"
           echo "$OUT" | grep -q "args.ts" || { echo "search did not find args.ts"; exit 1; }
+
+          # The same again where a user's data really lives.
+          unset SCRYBE_DATA_DIR
+          npx --no-install scrybe project add --id default-dir
+          npx --no-install scrybe source add -P default-dir -S primary --type code --root "$R"
+          npx --no-install scrybe index --project-id default-dir --full
+          OUT="$(npx --no-install scrybe search code -P default-dir --top-k 2 "parse command line arguments")"
+          echo "$OUT" | grep -q "args.ts" || { echo "search in the default data directory did not find args.ts"; exit 1; }
 
   windows-upgrade:
     # Upgrades a global 0.56 install to the packed 1.0 while 0.56's server runs, and again after stopping it first.

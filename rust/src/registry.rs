@@ -105,7 +105,7 @@ fn migrate(list: &mut [Value]) -> Vec<String> {
 /// `load` for a reader: `None` when the file can't be read as a list. A flat project is saved in its new shape.
 fn load() -> Option<Vec<Value>> {
     let mut list = read_list().ok()??;
-    if !migrate(&mut list).is_empty() && crate::index::refuse_live_data_dir().is_ok() {
+    if !migrate(&mut list).is_empty() {
         // A writer holding the lock saves the new shape itself.
         if let Ok(_guard) = WRITE.try_lock() {
             if let Err(e) = load_list() {
@@ -337,7 +337,7 @@ pub fn assign_table(project: &str, source: &Source, emb: &EmbedConfig) -> Result
 pub fn table_to_read(project: &str, source: &Source, emb: &EmbedConfig) -> Result<Option<String>> {
     if source.table_name.is_none() {
         let on_disk = crate::store::db_path().join(format!("{}.lance", table_name_for(project, source, emb))).exists();
-        if !on_disk || crate::index::refuse_live_data_dir().is_err() {
+        if !on_disk {
             return Ok(None);
         }
     }

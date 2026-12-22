@@ -241,10 +241,6 @@ async fn in_process(store: &Store, a: &IndexArgs, project: &str, sources: &[Stri
 }
 
 async fn run(store: Store, a: IndexArgs) -> Result<i32> {
-    if let Err(e) = index::refuse_live_data_dir() {
-        eprintln!("[scrybe] {e:#}");
-        return Ok(1);
-    }
     let status = registry::embedding_status();
     if status["config_error"] == true {
         eprintln!("[scrybe] {}", status["config_error_message"].as_str().unwrap_or("embedding config error"));

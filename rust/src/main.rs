@@ -81,7 +81,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the read tools to many clients over HTTP on loopback (scratch data dirs only)
+    /// Serve the read tools to many clients over HTTP on loopback
     Serve,
     /// Search code or knowledge
     Search(SearchArgs),

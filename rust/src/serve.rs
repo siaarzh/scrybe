@@ -12,7 +12,6 @@ use crate::ephemeral;
 use crate::jsstr::{js_trim, parse_int, parse_json};
 use crate::presets;
 use crate::onboarding;
-use crate::index::refuse_live_data_dir;
 use crate::jobs::{self, Queue, Request};
 use crate::lifecycle::Lifecycle;
 use crate::locks::{self, Lock};
@@ -1374,8 +1373,6 @@ fn close_orphaned_jobs(queue: &Arc<Queue>, cutoff: i64) {
 }
 
 pub async fn serve(store: Store) -> Result<()> {
-    // The pidfile would point real clients at this unfinished server.
-    refuse_live_data_dir()?;
     std::fs::create_dir_all(data_dir())?;
     crate::config::mark_server();
     // Same lock file as the TypeScript daemon: the operating system drops it if this process dies.

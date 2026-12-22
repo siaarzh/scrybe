@@ -100,20 +100,6 @@ pub(crate) fn check_cancel(options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Writes must never reach a real data dir while this port is unfinished.
-pub fn refuse_live_data_dir() -> Result<()> {
-    let dir = std::fs::canonicalize(data_dir()).unwrap_or_else(|_| data_dir());
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let live = std::fs::canonicalize(home.join(".local/share/scrybe")).unwrap_or_else(|_| home.join(".local/share/scrybe"));
-    if dir == live {
-        bail!("refusing to write to {}: this build only indexes a scratch data dir (set SCRYBE_DATA_DIR)", dir.display());
-    }
-    if std::env::var_os("SCRYBE_DATA_DIR").is_none() {
-        bail!("refusing to write without an explicit SCRYBE_DATA_DIR");
-    }
-    Ok(())
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -416,7 +402,6 @@ pub async fn index_source(store: &Store, project_id: &str, source_id: &str, mode
 }
 
 async fn index_source_attempt(store: &Store, project_id: &str, source_id: &str, mode: Mode, options: &Options, attempt: u32) -> Result<Value> {
-    refuse_live_data_dir()?;
     let project = registry::get_project(project_id).with_context(|| format!("Project '{project_id}' not found"))?;
     let source: &Source = project.sources.iter().find(|s| s.source_id == source_id).with_context(|| format!("Source '{source_id}' not found in project '{project_id}'"))?;
     if source.kind() == "ticket" {
