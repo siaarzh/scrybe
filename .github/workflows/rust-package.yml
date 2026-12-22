@@ -718,7 +718,7 @@ jobs:
           unset SCRYBE_DATA_DIR
           npx --no-install scrybe project add --id default-dir
           npx --no-install scrybe source add -P default-dir -S primary --type code --root "$R"
-          npx --no-install scrybe index --project-id default-dir --full
+          npx --no-install scrybe index --project-id default-dir --source-ids primary --full
           OUT="$(npx --no-install scrybe search code -P default-dir --top-k 2 "parse command line arguments")"
           echo "$OUT" | grep -q "args.ts" || { echo "search in the default data directory did not find args.ts"; exit 1; }
 
