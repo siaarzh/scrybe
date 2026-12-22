@@ -367,7 +367,7 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: scrybe-rs-macos-x64
           path: ${{ runner.temp }}/artifact
@@ -500,7 +500,7 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: scrybe-rs-${{ matrix.name }}
           path: ${{ runner.temp }}/artifact
@@ -531,12 +531,12 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: vectors-*
           path: ${{ runner.temp }}/vectors
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: jina-*
           path: ${{ runner.temp }}/vectors
@@ -567,7 +567,7 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: scrybe-rs-*
           path: ${{ runner.temp }}/archives
@@ -651,7 +651,7 @@ jobs:
         with:
           node-version: ${{ matrix.node || 22 }}
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: npm-tarballs
           path: ${{ runner.temp }}/tarballs
@@ -742,7 +742,7 @@ jobs:
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: npm-tarballs
           path: ${{ runner.temp }}/tarballs
