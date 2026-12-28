@@ -129,7 +129,7 @@ The entry runs a small script in the data directory (`daemon-autostart.sh`, or `
 
 ---
 
-## HTTP API reference (Contract 14)
+## HTTP API reference
 
 Base URL: `http://127.0.0.1:<port>` — port discovered from `<DATA_DIR>/daemon.pid`.
 
@@ -140,7 +140,7 @@ All requests and responses use JSON. `/events` is SSE (`text/event-stream`). Una
 ### `GET /health`
 
 ```json
-{ "ready": true, "version": "0.15.0", "uptimeMs": 12345, "pid": 1234 }
+{ "ready": true, "version": "1.0.1", "uptimeMs": 12345, "pid": 1234 }
 ```
 
 ### `GET /status`
@@ -202,7 +202,7 @@ Error responses: `400 invalid_source_type` (non-code source), `404 project_not_f
 
 ---
 
-## MCP transport (Contract 20)
+## MCP transport
 
 The daemon exposes endpoints for MCP communication via two different wire formats:
 
@@ -231,7 +231,7 @@ Returns the list of available tools and the daemon version.
 
 ```json
 {
-  "daemon_version": "0.33.0",
+  "daemon_version": "1.0.1",
   "tools": [
     {
       "name": "list_projects",
@@ -330,32 +330,13 @@ Daemon logs this for per-client tracing. Not required, but recommended for debug
 
 ---
 
-## DaemonClient (Contract 15)
+## Client library
 
-The npm package no longer ships a JavaScript client from 1.0: talk to the HTTP API above directly. Versions before 1.0 exported a typed client from `src/daemon/client.ts`:
-
-```ts
-import { DaemonClient } from "./src/daemon/client.js";
-
-// Discover from pidfile
-const client = DaemonClient.fromPidfile();
-if (!client) { console.error("daemon not running"); process.exit(1); }
-
-// One-shot calls
-const status = await client.status();
-await client.kick({ projectId: "cmx-ionic", mode: "incremental" });
-
-// SSE stream
-for await (const event of client.watchEvents()) {
-  console.log(event.event, event.projectId);
-}
-
-client.close(); // abort any open SSE stream
-```
+There is none: talk to the HTTP API above directly.
 
 ---
 
-## Environment variables (Contract 16)
+## Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
@@ -411,7 +392,7 @@ For sources whose vector column has grown past the row-count threshold, the daem
 
 ---
 
-## JSONL log (Contract 18)
+## JSONL log
 
 The daemon appends every job lifecycle event to `<DATA_DIR>/daemon-log.jsonl`. Each line is a `DaemonEvent` JSON object (same shape as `/events` SSE). The file rotates at 10 MB; up to 2 archives are kept (`daemon-log.1.jsonl.gz`, `daemon-log.2.jsonl.gz`).
 
@@ -494,6 +475,4 @@ The same path also fires on a new commit on the current branch (`branchChanged: 
 - **Health check on activation:** if `/health` fails, start the daemon.
 - **MCP config:** extension auto-writes `~/.claude.json` `mcpServers.scrybe` entry on first activation.
 
-Cross-stub contracts 14–19 (HTTP surface, DaemonClient, env vars, test helpers, JSONL log, install scripts) are frozen as of v0.15.0 — additions are allowed, field renames/removals require an API version bump.
-
-**Exception (#102):** the `Access-Control-Allow-Origin: *` response header was removed, and any request carrying an `Origin` header is now refused outright. That is a removal under Contract 14, but it did not get a version bump: the header only ever mattered to a browser reading the response across origins, browsers are now rejected before a response is built at all, and no consumer in this repository ever read that header.
+The HTTP API is stable: fields may be added, and removing or renaming one needs an API version bump. One exception was made: the `Access-Control-Allow-Origin: *` response header is gone, and any request carrying an `Origin` header is refused, because only browsers send one.
