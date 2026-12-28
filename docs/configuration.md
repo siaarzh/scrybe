@@ -102,7 +102,26 @@ On Linux and Intel Macs the onnxruntime library ships as a file beside the scryb
 
 ### Choosing a local model
 
-The catalog also offers `jinaai/jina-embeddings-v2-base-code` (768d, ~155 MB), a model trained on code. To use it, add a local preset with `max_input_tokens: 512`, assign it to the code slot (and the text slot if you want one model for everything), then reindex every source: vectors from different models can't be mixed.
+The catalog also offers `jinaai/jina-embeddings-v2-base-code` (768d, ~155 MB), a model trained on code. In small tests on our own repositories it found better code matches than the default.
+
+To switch, add this preset to `embedding_presets` in `<DATA_DIR>/config.json`. The command line has no option for `max_input_tokens`, and without that limit long chunks take more memory and time than the figures below:
+
+```json
+"jina": {
+  "provider": "local",
+  "model": "jinaai/jina-embeddings-v2-base-code",
+  "max_input_tokens": 512
+}
+```
+
+Then use it for code and rebuild the code indexes:
+
+```bash
+scrybe model assign --code jina
+scrybe model switch --source-type code
+```
+
+Or ask your agent to do it: the MCP tool `add_embedding_preset` accepts `max_input_tokens`. To use one model for issues too, repeat with `--text jina` and `--source-type text`.
 
 | | `multilingual-e5-small` (default) | `jina-embeddings-v2-base-code` |
 |---|---|---|
