@@ -10,14 +10,33 @@ If an endpoint ignores a float request and returns base64, embedding fails with 
 
 ## Environment variables
 
-Environment variables supply credentials and legacy provider settings. Set them in `.env` or in the MCP server's `env` block in `~/.claude.json`. Named embedding presets and assignments in `config.json` select the embedding models.
+Set them in `<DATA_DIR>/.env` or in the MCP server's `env` block in `~/.claude.json`. The shell environment or `env` block wins over the file.
 
-**Precedence (highest to lowest):**
-1. Shell environment / MCP `env` block
-2. `<DATA_DIR>/.env` file (written by `scrybe init`)
-3. Provider defaults derived from `EMBEDDING_BASE_URL`
-4. `OPENAI_API_KEY` fallback (triggers OpenAI defaults)
-5. **Local offline embedder** — `Xenova/multilingual-e5-small` (384d) — when none of the above are set
+They hold credentials and tuning. They do not pick the embedding model: presets in `<DATA_DIR>/config.json` do, as the next section describes.
+
+---
+
+## Choosing the embedding model
+
+Each model setup is a named preset, and two slots point at presets: `code` for repositories and `text` for issues. Out of the box both use the local model. `scrybe init` sets this up for you; by hand:
+
+```bash
+echo 'SCRYBE_VOYAGE_API_KEY=pa-...' >> ~/.local/share/scrybe/.env   # Linux path; `scrybe doctor` shows yours
+scrybe model preset add voyage-code --provider voyage --model voyage-code-3 --credentials '${SCRYBE_VOYAGE_API_KEY}'
+scrybe model assign --code voyage-code
+scrybe model switch --source-type code                             # rebuilds every code index with the new model
+```
+
+For an OpenAI-compatible endpoint scrybe has no built-in entry for (Mistral, Ollama, LM Studio and so on), use the `custom` provider with its URL and vector size:
+
+```bash
+scrybe model preset add ollama --provider custom --model nomic-embed-text \
+  --base-url http://localhost:11434/v1 --dim 768 --credentials any
+```
+
+`scrybe model show` prints what is in use, and `scrybe model list` the built-in models. Full syntax: [cli-reference.md](cli-reference.md).
+
+**Settings from older versions.** When scrybe starts on a data directory with no `config.json`, it creates one, taking the provider from `SCRYBE_CODE_EMBEDDING_API_KEY`, `_BASE_URL`, `_MODEL` and `_DIMENSIONS` (and `SCRYBE_KNOWLEDGE_EMBEDDING_*` for issues) in `<DATA_DIR>/.env`. Once the file exists, changing the URL, model or dimensions there has no effect. The older names `EMBEDDING_*`, `SCRYBE_TEXT_EMBEDDING_*`, `EMBED_BATCH_*` and the `OPENAI_API_KEY` fallback are ignored, with a warning when they are set in the environment.
 
 ---
 
@@ -64,11 +83,10 @@ Changes apply on the next reindex; existing chunks keep their original boundarie
 
 ## Local embedder (default)
 
-When no `EMBEDDING_*` or `OPENAI_API_KEY` env vars are set, Scrybe runs an ONNX model inside the daemon with onnxruntime — no API key, no network call after first download.
+Unless you assign another preset, scrybe runs an ONNX model inside the daemon with onnxruntime — no API key, no network call after first download.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCRYBE_LOCAL_EMBEDDER` | `Xenova/multilingual-e5-small` | HuggingFace model ID for the local embedder. Set by `scrybe init`. Override to use a different ONNX-compatible model. |
 | `SCRYBE_MODEL_CACHE_DIR` | `${DATA_DIR}/models` | Where local model weights are stored. Override to relocate or share the cache (e.g. across CI runs). |
 | `SCRYBE_MODEL_REMOTE_HOST` | `https://huggingface.co` | Where local models are downloaded from. Point it at a mirror that serves the same paths. |
 | `SCRYBE_EMBED_IDLE_SECS` | `300` | Seconds without use after which the daemon unloads the local model and returns its memory. The next search or index loads it again, about half a second. `0` keeps the model loaded. |
@@ -101,31 +119,12 @@ Things to know before switching:
 
 ---
 
-## Code embedding (API provider)
-
-Used for all `code` sources when an API provider is configured.
+## Embedding requests (hosted providers)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `EMBEDDING_API_KEY` | — | API key. Falls back to `OPENAI_API_KEY` if not set. |
-| `EMBEDDING_BASE_URL` | — | Base URL for the embeddings endpoint. Set to switch providers. |
-| `EMBEDDING_MODEL` | auto | Model name. Auto-set for known providers; required for unknown ones. |
-| `EMBEDDING_DIMENSIONS` | auto | Vector dimensions. Auto-set for known providers; required for unknown ones. |
-| `EMBED_BATCH_SIZE` | `100` | Initial ceiling for chunks per embedding request. Scrybe auto-tunes the actual batch size per codebase and provider — you don't need to adjust this for normal use. |
-| `EMBED_BATCH_DELAY_MS` | `0` | Delay in ms between batches. |
-
----
-
-## Text / knowledge embedding
-
-Used for `ticket` and other knowledge sources. Falls back to the code embedding settings if not set.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `SCRYBE_TEXT_EMBEDDING_API_KEY` | `EMBEDDING_API_KEY` | API key for knowledge sources. |
-| `SCRYBE_TEXT_EMBEDDING_BASE_URL` | `EMBEDDING_BASE_URL` | Base URL for knowledge source embeddings. |
-| `SCRYBE_TEXT_EMBEDDING_MODEL` | `EMBEDDING_MODEL` | Model for knowledge source embeddings. |
-| `SCRYBE_TEXT_EMBEDDING_DIMENSIONS` | `EMBEDDING_DIMENSIONS` | Dimensions for knowledge source embeddings. |
+| `SCRYBE_EMBED_BATCH_SIZE` | `100` | Initial ceiling for chunks per embedding request. scrybe tunes the actual size per codebase and provider, so you rarely need this. |
+| `SCRYBE_EMBED_BATCH_DELAY_MS` | `0` | Delay in ms between batches. |
 
 ---
 
@@ -182,12 +181,12 @@ Optional post-retrieval re-scoring through a reranking-capable HTTP provider (e.
 | `SCRYBE_RERANK` | `false` | Set to `true` to enable reranking. |
 | `SCRYBE_RERANK_MODEL` | `rerank-2.5` | Reranker model. Auto-detected for Voyage AI; required with `SCRYBE_RERANK_BASE_URL`. |
 | `SCRYBE_RERANK_BASE_URL` | — | Reranker endpoint for non-Voyage HTTP providers. |
-| `SCRYBE_RERANK_API_KEY` | `EMBEDDING_API_KEY` | API key for HTTP reranking. |
+| `SCRYBE_RERANK_API_KEY` | — | API key for HTTP reranking. When reranking is on and this is unset, scrybe copies `SCRYBE_CODE_EMBEDDING_API_KEY` into it at startup. |
 | `SCRYBE_RERANK_FETCH_MULTIPLIER` | `5` | Candidate pool = `top_k × multiplier` before reranking. |
 | `SCRYBE_RERANK_BLEND_TOP3` | `0.75,0.25` | Retrieval,rerank weight blend for results at original rank ≤ 3. |
 | `SCRYBE_RERANK_BLEND_TAIL` | `0.40,0.60` | Retrieval,rerank weight blend for results at original rank ≥ 11. |
 
-When using Voyage AI, set only `SCRYBE_RERANK=true` — endpoint and model are auto-detected from `EMBEDDING_BASE_URL`. For another HTTP provider, set `SCRYBE_RERANK_BASE_URL` and `SCRYBE_RERANK_MODEL`. `SCRYBE_RERANK_PROVIDER=local` is no longer supported. Position-aware blending weights the first-stage rank against the reranker score, interpolating between the top-3 and tail weights above.
+With `SCRYBE_CODE_EMBEDDING_BASE_URL=https://api.voyageai.com/v1` in the environment or `.env`, `SCRYBE_RERANK=true` is enough: the endpoint and model are filled in. Otherwise also set `SCRYBE_RERANK_BASE_URL` and `SCRYBE_RERANK_MODEL`. `SCRYBE_RERANK_PROVIDER=local` is no longer supported. Position-aware blending weights the first-stage rank against the reranker score, interpolating between the top-3 and tail weights above.
 
 ---
 
@@ -260,15 +259,11 @@ On Linux (glibc), the daemon caps `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOL
 
 ## Known providers
 
-| Provider | How to select | Default model | Dimensions | Reranking |
-|----------|---------------|---------------|------------|-----------|
-| **Local (offline)** | No env vars set (default) | `Xenova/multilingual-e5-small` | 384 | — |
-| OpenAI | `EMBEDDING_BASE_URL=https://api.openai.com/v1` | `text-embedding-3-small` | 1536 | — |
-| Voyage AI | `EMBEDDING_BASE_URL=https://api.voyageai.com/v1` | `voyage-code-3` (code) / `voyage-4` (text) | 1024 | `rerank-2.5` |
-| Mistral | `EMBEDDING_BASE_URL=https://api.mistral.ai/v1` | `mistral-embed` | 1024 | — |
+| Provider | `--provider` | Models | Reranking |
+|----------|--------------|--------|-----------|
+| **Local (offline, default)** | `local` | `Xenova/multilingual-e5-small` (384 dimensions), `Xenova/all-MiniLM-L6-v2` (384), `jinaai/jina-embeddings-v2-base-code` (768) | — |
+| Voyage AI | `voyage` | `voyage-code-3` for code, `voyage-4` for issues (1024) and others | `rerank-2.5` |
+| OpenAI | `openai` | `text-embedding-3-small` (1536), `text-embedding-3-large` (3072) | — |
+| Any OpenAI-compatible endpoint | `custom` | yours; `--base-url` and `--dim` are required | — |
 
-For unknown providers, set `EMBEDDING_MODEL` and `EMBEDDING_DIMENSIONS` explicitly.
-
-**Switching providers:** changing model or dimensions invalidates all existing indexed data. Scrybe detects this and returns a `dimensions_mismatch` error until you run a full reindex of every project.
-
-**Development tip:** keep all provider configs in `.env` as commented blocks and uncomment the active one — no MCP restart needed for CLI testing.
+**Switching providers:** changing model or dimensions invalidates all existing indexed data. Scrybe detects this and returns a `dimensions_mismatch` error until the affected sources are rebuilt: `scrybe model switch --source-type code` (or `text`).

@@ -123,7 +123,7 @@ scrybe daemon (one per machine)  ──►  LanceDB (embedded)
   (on by default). On large indexes the vector side is served by a native quantized ANN index, built and
   maintained automatically in the background.
 - **Optional reranking** — post-retrieval re-scoring via a reranking provider (e.g. Voyage `rerank-2.5`);
-  set `SCRYBE_RERANK=true`.
+  see [docs/configuration.md](docs/configuration.md#reranking).
 
 scrybe is written in Rust and builds on [LanceDB](https://lancedb.com), [Tree-sitter](https://tree-sitter.github.io) and [ONNX Runtime](https://onnxruntime.ai).
 
@@ -150,24 +150,20 @@ scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo \
 scrybe index -P myrepo -S github-issues --full
 ```
 
-Tokens are referenced via `${VAR}` and resolved at fetch time. Knowledge sources can use a separate
-embedding model (`SCRYBE_KNOWLEDGE_EMBEDDING_*`). Details: [docs/configuration.md](docs/configuration.md).
+Tokens are referenced via `${VAR}` and resolved at fetch time. Details: [docs/configuration.md](docs/configuration.md).
 
 ## Embedding providers
 
-Scrybe uses an OpenAI-compatible embeddings API. The default is the local offline embedder; point
-`SCRYBE_CODE_EMBEDDING_BASE_URL` at a provider to switch. Model/dimensions are auto-detected for known
-providers (OpenAI, Voyage AI, Mistral).
+The default is a local model. To use Voyage AI, OpenAI or any OpenAI-compatible endpoint instead, run `scrybe init` again, or add a preset and assign it:
 
-```env
-# Example — Voyage AI (voyage-code-3, code-optimized, free first 200M tokens)
-SCRYBE_CODE_EMBEDDING_API_KEY=pa-...
-SCRYBE_CODE_EMBEDDING_BASE_URL=https://api.voyageai.com/v1
+```bash
+echo 'SCRYBE_VOYAGE_API_KEY=pa-...' >> ~/.local/share/scrybe/.env   # Linux path; `scrybe doctor` shows yours
+scrybe model preset add voyage-code --provider voyage --model voyage-code-3 --credentials '${SCRYBE_VOYAGE_API_KEY}'
+scrybe model assign --code voyage-code
+scrybe model switch --source-type code                             # rebuilds every code index with the new model
 ```
 
-Changing model/dimensions makes existing indexes incompatible — scrybe detects this and returns repair
-instructions (`scrybe doctor --repair`, or `scrybe index -P <id> -S <id> --full`). All embedding vars:
-[docs/configuration.md](docs/configuration.md).
+Vectors from different models can't be mixed, so changing the model means a full reindex. Code and issues can use different models. Details: [docs/configuration.md](docs/configuration.md).
 
 ## CLI
 
@@ -209,7 +205,7 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 
 ### What changed in 1.0
 
-1.0 replaced the earlier Node.js version with a native program. Commands, tool names, settings and the index on disk stayed the same, so no reindex is needed. Stop the old background process before upgrading; the [1.0.0 release notes](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0) have the steps.
+1.0 replaced the earlier Node.js version with a native program. Commands, tool names and the index on disk stayed the same, and so did all but a few settings, so no reindex is needed. Stop the old background process before upgrading; the [1.0.0 release notes](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0) have the steps.
 
 Measured on a mini PC (Intel N100, 16 GB, Linux), one or two runs each, so expect different numbers on yours. The runs used the optional code model `jina-embeddings-v2-base-code`, which indexes about 2.4 times slower than the default. A chunk is roughly one function.
 

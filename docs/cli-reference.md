@@ -21,7 +21,7 @@ scrybe init
 scrybe init --register-only
 ```
 
-Config is written to `<DATA_DIR>/.env` and picked up automatically on subsequent runs. Local embedder: writes `SCRYBE_LOCAL_EMBEDDER` + `SCRYBE_CODE_EMBEDDING_DIMENSIONS`. External provider: writes `SCRYBE_CODE_EMBEDDING_BASE_URL`, `SCRYBE_CODE_EMBEDDING_MODEL`, `SCRYBE_CODE_EMBEDDING_DIMENSIONS`, `SCRYBE_CODE_EMBEDDING_API_KEY`.
+The model choice is written to `<DATA_DIR>/config.json` as presets, and API keys to `<DATA_DIR>/.env`. Both are picked up on the next run.
 
 MCP auto-registration detects and offers to update: **Claude Code** (`~/.claude.json`), **Cursor** (`~/.cursor/mcp.json`), **Codex** (`~/.codex/config.toml`), **Cline** and **Roo Code** (VS Code globalStorage paths).
 
@@ -65,7 +65,7 @@ On Windows, `scrybe doctor` also queries registered AV products and Defender sta
 | `env.windows_av.no_active_av` | `ok` | Defender disabled and no other AV active — informational only. |
 | `env.windows_av.repos_tip` | `ok` | Informational tip about AV scanning indexed repo paths. Only emitted when at least one of the above rows is `warn`. |
 
-See [README #windows-av](../README.md#windows-av) for remediation steps (Defender exclusion snippet, MBAM allow-list walkthrough).
+See [troubleshooting.md](troubleshooting.md) for remediation steps (Defender exclusion snippet, MBAM allow-list walkthrough).
 
 #### npm prefix writability (POSIX)
 
@@ -1023,13 +1023,14 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 
 ### Embedding (code sources)
 
+The URL, model and dimensions here and in the next table are read only when scrybe creates `config.json` on a new data directory. After that, presets decide: see [configuration.md](configuration.md#choosing-the-embedding-model).
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SCRYBE_CODE_EMBEDDING_BASE_URL` | — | Base URL for the OpenAI-compatible embedding API (e.g. `https://api.voyageai.com/v1`) |
 | `SCRYBE_CODE_EMBEDDING_API_KEY` | — | API key for the code embedding provider |
 | `SCRYBE_CODE_EMBEDDING_MODEL` | auto-resolved | Embedding model name. Auto-resolved from the provider when the base URL is known |
 | `SCRYBE_CODE_EMBEDDING_DIMENSIONS` | auto-resolved | Embedding output dimensions |
-| `SCRYBE_LOCAL_EMBEDDER` | — | Set to a model ID (e.g. `Xenova/multilingual-e5-small`) to use local offline inference instead of an API |
 | `SCRYBE_EMBED_BATCH_SIZE` | `100` | Number of chunks per embedding API call |
 | `SCRYBE_EMBED_BATCH_DELAY_MS` | `0` | Delay (ms) between embedding API batches |
 
@@ -1037,16 +1038,16 @@ All variables are read from `<DATA_DIR>/.env` (lower priority) or from the OS en
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCRYBE_KNOWLEDGE_EMBEDDING_BASE_URL` | inherits code | Base URL override for knowledge sources |
-| `SCRYBE_KNOWLEDGE_EMBEDDING_API_KEY` | inherits code | API key override for knowledge sources |
-| `SCRYBE_KNOWLEDGE_EMBEDDING_MODEL` | inherits code | Model override for knowledge sources |
-| `SCRYBE_KNOWLEDGE_EMBEDDING_DIMENSIONS` | inherits code | Dimensions override for knowledge sources |
+| `SCRYBE_KNOWLEDGE_EMBEDDING_BASE_URL` | the code URL | Base URL for knowledge sources. With none of these four set, they use the local model |
+| `SCRYBE_KNOWLEDGE_EMBEDDING_API_KEY` | — | API key override for knowledge sources |
+| `SCRYBE_KNOWLEDGE_EMBEDDING_MODEL` | — | Model override for knowledge sources |
+| `SCRYBE_KNOWLEDGE_EMBEDDING_DIMENSIONS` | — | Dimensions override for knowledge sources |
 
 ### Reranking
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCRYBE_RERANK` | — | Set `true` to enable reranking. Auto-enabled when Voyage AI is the embedding provider |
+| `SCRYBE_RERANK` | — | Set `true` to enable reranking |
 | `SCRYBE_RERANK_API_KEY` | — | API key for the reranker |
 | `SCRYBE_RERANK_BASE_URL` | auto | Base URL for the reranking API (default: Voyage AI when auto-detected) |
 | `SCRYBE_RERANK_MODEL` | `rerank-2.5` | Reranker model name |

@@ -107,22 +107,23 @@ Repeat Steps 2 and 3 for each repo. Each project is independent; all are searcha
 
 ### Use an external embedding provider (optional)
 
-If you want Voyage AI, OpenAI, or another OpenAI-compatible endpoint instead of the default local embedder, create `<DATA_DIR>/.env`:
+If you want Voyage AI, OpenAI, or another OpenAI-compatible endpoint instead of the default local embedder, put the key in `<DATA_DIR>/.env`:
 
 ```env
-EMBEDDING_BASE_URL=https://api.voyageai.com/v1
-EMBEDDING_API_KEY=pa-...
+SCRYBE_VOYAGE_API_KEY=pa-...
 ```
 
 `<DATA_DIR>` is reported by `scrybe doctor` — typically `%LOCALAPPDATA%\scrybe\scrybe\` on Windows, `~/.local/share/scrybe/` on Linux, `~/Library/Application Support/scrybe/` on macOS.
 
-Then run a full reindex:
+Then add a preset, use it for code, and rebuild the code indexes:
 
 ```bash
-scrybe index --project-id <project-id> --full
+scrybe model preset add voyage-code --provider voyage --model voyage-code-3 --credentials '${SCRYBE_VOYAGE_API_KEY}'
+scrybe model assign --code voyage-code
+scrybe model switch --source-type code --yes
 ```
 
-(Switching providers changes embedding dimensions, which invalidates the existing index.)
+(Vectors from different models can't be mixed, so the existing index has to be rebuilt.)
 
 ### Add GitLab issues as a knowledge source
 
