@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript]
+        language: [rust, actions]
 
     steps:
       - uses: actions/checkout@v7
@@ -30,11 +30,9 @@ jobs:
         uses: github/codeql-action/init@v4.37.4
         with:
           languages: ${{ matrix.language }}
+          build-mode: none
           queries: security-extended
           config-file: ./.github/codeql-config.yml
-
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@v4.37.4
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4.37.4

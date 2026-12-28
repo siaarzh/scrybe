@@ -10,7 +10,7 @@ SCRYBE_CONTRACT_RELAY='["<path>/scrybe-relay"]' \
 node --test rust/contract/contract.test.mjs
 ```
 
-For the TypeScript build, use `SCRYBE_CONTRACT_BUILD=ts`, `["node","<dist>/index.js","daemon","start"]` as the server and `["node","<dist>/index.js"]` as the command line.
+For the 0.x TypeScript build (the `v0.56.0` tag), use `SCRYBE_CONTRACT_BUILD=ts`, `["node","<dist>/index.js","daemon","start"]` as the server and `["node","<dist>/index.js"]` as the command line.
 
 The GitLab and GitHub issues tests read the knowledge table with the Node LanceDB package. They find it next to a TypeScript `dist` command line, or in the `node_modules` named by `SCRYBE_CONTRACT_NODE_MODULES`; with neither they skip.
 

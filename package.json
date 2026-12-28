@@ -1,6 +1,7 @@
 {
   "name": "scrybe-cli",
   "version": "1.0.1",
+  "private": true,
   "description": "Self-hosted semantic code search with MCP",
   "author": "Serzhan Akhmetov",
   "license": "MIT",
@@ -12,87 +13,12 @@
   "bugs": {
     "url": "https://github.com/siaarzh/scrybe/issues"
   },
-  "keywords": [
-    "code-search",
-    "semantic-search",
-    "mcp",
-    "rag",
-    "lancedb",
-    "embeddings",
-    "ast",
-    "tree-sitter",
-    "claude"
-  ],
   "type": "module",
-  "bin": {
-    "scrybe": "./dist/index.js"
-  },
   "scripts": {
-    "preinstall": "node npm-hooks/pre-install.js",
-    "postinstall": "node npm-hooks/post-install.js",
-    "build": "tsc",
-    "pretest": "npm run build",
-    "test": "vitest run",
-    "pretest:watch": "npm run build",
-    "test:watch": "vitest",
-    "test:scenarios": "vitest run --config vitest.scenarios.config.ts",
-    "lint": "tsc -p tsconfig.lint.json && node tools/check-no-git-exec.mjs",
-    "lint:no-git-exec": "node tools/check-no-git-exec.mjs",
-    "test:all": "npm run test && npm run build && npm run test:scenarios",
-    "prepublishOnly": "npm run build"
-  },
-  "files": [
-    "dist/",
-    "npm-hooks/pre-install.js",
-    "npm-hooks/post-install.js"
-  ],
-  "overrides": {
-    "protobufjs": "^7.6.3",
-    "ws": "^8.21.1",
-    "fast-uri": "^3.1.8",
-    "hono": "^4.13.11",
-    "@hono/node-server": "^1.19.13",
-    "sharp": "^0.35.5",
-    "openai@4.29.2": {
-      "@types/node": "$@types/node"
-    }
-  },
-  "dependencies": {
-    "@clack/prompts": "^1.2.0",
-    "@lancedb/lancedb": "^0.37.1",
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "@parcel/watcher": "^2.5.6",
-    "@xenova/transformers": "~2.17.2",
-    "apache-arrow": "^17.0.0",
-    "commander": "^15.0.0",
-    "ignore": "^7.0.5",
-    "ink": "^7.0.1",
-    "openai": "^7.5.0",
-    "react": "^19.2.5",
-    "tree-sitter": "^0.21.0",
-    "tree-sitter-c": "0.23.2",
-    "tree-sitter-c-sharp": "0.23.1",
-    "tree-sitter-cpp": "0.23.4",
-    "tree-sitter-go": "0.23.4",
-    "tree-sitter-java": "0.23.5",
-    "tree-sitter-javascript": "0.23.1",
-    "tree-sitter-python": "0.23.4",
-    "tree-sitter-ruby": "^0.23.1",
-    "tree-sitter-rust": "0.23.1",
-    "tree-sitter-typescript": "0.23.2",
-    "update-notifier": "^7.3.1",
-    "zod": "^4.4.3"
-  },
-  "devDependencies": {
-    "@types/node": "^26.0.1",
-    "@types/react": "^19.2.14",
-    "@types/update-notifier": "^6.0.8",
-    "tree-sitter-cli": "^0.27.0",
-    "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.2"
+    "test:contract": "node --test rust/contract/contract.test.mjs",
+    "test:plugin": "node --test plugins/tests/search-guard.test.mjs plugins/tests/search-guard-surfaces.test.mjs"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22"
   }
 }

@@ -277,7 +277,7 @@ jobs:
           export SCRYBE_DATA_DIR="$T/smoke-data"
           R="$T/vec-repo"
           mkdir -p "$R"
-          cp -r "$W/src/plugins" "$W/docs" "$R/"
+          cp -r "$W/plugins" "$W/rust/npm" "$W/docs" "$R/"
           git -C "$R" init -q
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init
@@ -415,7 +415,7 @@ jobs:
           export SCRYBE_DATA_DIR="$T/smoke-data"
           R="$T/vec-repo"
           mkdir -p "$R"
-          cp -r "$W/src/plugins" "$W/docs" "$R/"
+          cp -r "$W/plugins" "$W/rust/npm" "$W/docs" "$R/"
           git -C "$R" init -q
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid add -A
           git -C "$R" -c user.name=ci -c user.email=ci@example.invalid commit -qm init

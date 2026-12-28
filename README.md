@@ -4,7 +4,6 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/scrybe-cli"><img src="https://img.shields.io/npm/v/scrybe-cli" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/scrybe-cli?activeTab=versions"><img src="https://img.shields.io/npm/v/scrybe-cli/next?label=npm%40next" alt="npm next version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://snyk.io/test/github/siaarzh/scrybe"><img src="https://snyk.io/test/github/siaarzh/scrybe/badge.svg" alt="Known Vulnerabilities"></a>
 </p>
@@ -26,8 +25,6 @@ Ask your agent a natural-language question. scrybe returns the right chunks; Gre
 ```bash
 npx scrybe-cli@latest init
 ```
-
-1.0 is on npm's `next` tag for a few days before it becomes `latest`. To try it now, use `scrybe-cli@next` wherever these docs say `scrybe-cli@latest`.
 
 The wizard picks an embedding provider, validates any API key, discovers repos, generates `.scrybeignore`
 files, and auto-registers the MCP server in `~/.claude.json` / `~/.cursor/mcp.json`.
