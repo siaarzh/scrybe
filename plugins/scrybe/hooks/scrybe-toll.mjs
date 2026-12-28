@@ -67,7 +67,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-/** Mirrors getDataDir() in src/config.ts. Keep the two in step. */
+/** Mirrors the data directory in rust/src/config.rs. Keep the two in step. */
 function getDataDir() {
   if (process.env.SCRYBE_DATA_DIR) return process.env.SCRYBE_DATA_DIR;
   const home = homedir();
