@@ -11,16 +11,18 @@ You need Node.js 18 or newer for the npm launcher, and Linux x64 or arm64 (glibc
 
 ## 2. Choose an embedding model (optional)
 
-Out of the box scrybe uses a local model: no API key, and no network access after a one-time download of about 120 MB. `scrybe init` is the easy way to change that, and it also covers steps 3 to 7 below.
+Out of the box scrybe uses a local model: no API key, and no network access after a one-time download of about 120 MB. `scrybe init` is the easy way to change that, and it also covers steps 3, 5 and 7 below.
 
-To set a hosted provider by hand, put its key in the `.env` file in scrybe's data directory (`scrybe doctor` shows where that is). For Voyage AI, whose `voyage-code-3` model is trained on code:
+To use a hosted provider without the wizard, add a preset and assign it. For Voyage AI, whose `voyage-code-3` model is trained on code:
 
-```env
-EMBEDDING_API_KEY=pa-...
-EMBEDDING_BASE_URL=https://api.voyageai.com/v1
+```bash
+echo 'SCRYBE_VOYAGE_API_KEY=pa-...' >> ~/.local/share/scrybe/.env   # Linux path; `scrybe doctor` shows yours
+scrybe model preset add voyage-code --provider voyage --model voyage-code-3 --credentials '${SCRYBE_VOYAGE_API_KEY}'
+scrybe model assign --code voyage-code
+scrybe model switch --source-type code                             # rebuilds every code index with the new model
 ```
 
-See [configuration.md](configuration.md) for all options.
+See [configuration.md](configuration.md#choosing-the-embedding-model) for all options.
 
 ## 3. Register a project
 
