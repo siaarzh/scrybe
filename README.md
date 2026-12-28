@@ -9,9 +9,9 @@
 
 **Let your coding agent search your code and your issue tracker by meaning, on your own machine.**
 
-scrybe indexes your repositories and their GitHub, GitLab or Forgejo issues, keeps the index up to date as you work, and gives Claude Code, Cursor and other MCP clients tools to search it. You can search from the command line too.
+scrybe indexes your repositories and their GitHub, GitLab or Forgejo issues, re-indexes files within seconds of a change while a client is open, and gives Claude Code, Cursor and other MCP clients tools to search it. You can search from the command line too.
 
-- **Private by default.** The embedding model runs on your machine. No account, no API key, and your code never leaves your computer. The model is a one-time download of about 120 MB. You can switch to Voyage AI, OpenAI or your own endpoint if you prefer.
+- **Local by default.** Indexing and search run on your machine, with no account and no API key, and scrybe sends your code nowhere. (Your agent still sends the results it reads to its own model provider, like any file it opens.) You can switch to Voyage AI, OpenAI or your own embedding endpoint if you prefer.
 - **One native program.** scrybe 1.0 is written in Rust, with its database built in. No Docker, no database server.
 - **One index for every client.** All your editors and agents share a single background process, so opening five sessions doesn't load five copies.
 - **Code and issues together.** Ask where something is implemented, or whether anyone has reported it before.
@@ -23,11 +23,15 @@ scrybe indexes your repositories and their GitHub, GitLab or Forgejo issues, kee
 npx scrybe-cli@latest init
 ```
 
-The wizard sets up the embedding model, finds your repositories, builds the first index and adds scrybe to your MCP client. Restart the client, then ask it something like:
+The wizard downloads the embedding model (about 120 MB, once), finds your repositories, builds the first index and adds scrybe to your MCP client. Restart the client, then ask it something like:
 
 > How does login work in this project?
 >
 > Has anyone reported uploads failing on slow connections?
+
+The second question needs your issue tracker connected, which takes a read-only access token: see [Knowledge sources](#knowledge-sources).
+
+The first index runs on your CPU, so a large repository on a small machine can take hours. After that only changed files are indexed again.
 
 **You need** Node.js 18 or newer (only for the small npm launcher), about 250 MB of disk space for the program, and one of these systems:
 
@@ -39,29 +43,15 @@ The wizard sets up the embedding model, finds your repositories, builds the firs
 
 npm picks the right prebuilt program for your system as an optional dependency, so don't install with `--omit=optional` or `--no-optional`.
 
-## Why search by meaning?
+## Why not just let the agent grep?
 
-`grep` is the right tool when you know the exact words. scrybe is for when you don't:
+For exact names, or in a small repository, grep is usually enough. scrybe helps when you or your agent don't know which words the code uses, or when the answer sits in an old issue that describes the problem differently:
 
 > **"How does incremental reindex decide which files changed?"**
 >
 > In scrybe's own code, `grep "files changed"` finds nothing under `rust/src`, because nobody wrote that phrase. scrybe finds the lines in `rust/src/index.rs` that compare each file's stored hash with its current one.
 
-It works across languages as well: with the default model you can ask in Russian or Chinese and find English code.
-
-## What changed in 1.0
-
-1.0 replaced the earlier Node.js version with a native program. Commands, tool names, settings and the index on disk stayed the same, so upgrading needs no reindex. Measured on one 16 GB Linux machine with the local `jina-embeddings-v2-base-code` model, one or two runs each, so expect different numbers on yours:
-
-| | 0.56 (Node.js) | 1.0 (Rust) |
-| --- | --- | --- |
-| Install size | about 1.8 GB | about 250 MB |
-| Background process, idle, small index | 153 MB | 32 MB |
-| Peak memory, full index of about 7,000 chunks | 1,130 MB | 460 MB |
-| Time for that index | 12,400 s | 6,200 s |
-| Median search on it | 190–270 ms | 75 ms |
-
-Coming from 0.x? Read the [upgrade steps](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0) first.
+The default model, `multilingual-e5-small`, handles about 100 languages, so you can ask in Russian or Chinese and find English code.
 
 ## Connect an MCP client
 
@@ -71,31 +61,41 @@ Coming from 0.x? Read the [upgrade steps](https://github.com/siaarzh/scrybe/rele
 npm install -g scrybe-cli
 ```
 
-and add it to your client's MCP servers (`~/.claude.json` for Claude Code):
+add it to your client's MCP servers (`~/.claude.json` for Claude Code):
 
 ```json
-"scrybe": {
-  "type": "stdio",
-  "command": "scrybe",
-  "args": ["mcp"]
+{
+  "mcpServers": {
+    "scrybe": {
+      "type": "stdio",
+      "command": "scrybe",
+      "args": ["mcp"]
+    }
+  }
 }
 ```
 
-Prefer no global install? Use `"command": "npx", "args": ["-y", "scrybe-cli@latest", "mcp"]` (the first run downloads the package). Credentials go in `<DATA_DIR>/.env` (shown by `scrybe doctor`).
+then restart the client and ask it to add this repository to scrybe and index it, or use the [command line](#cli).
 
-`scrybe mcp` is a small relay: every MCP client talks through it to one shared background daemon, which holds the index and the model and starts on the first call.
+Prefer no global install? Use `"command": "npx", "args": ["-y", "scrybe-cli@latest", "mcp"]`, and write `npx scrybe-cli@latest` wherever these docs say `scrybe`.
+
+Every client talks to one shared background process, the daemon, which holds the index and the model. It starts on the first call and stops when no client is left; `scrybe daemon install` keeps it running from login, so indexing carries on between sessions.
+
+You need credentials only for an issue tracker or a hosted embedding provider. They go in the `.env` file in scrybe's data folder, which `scrybe doctor` shows.
 
 ### MCP tools
 
+Your agent will mostly use the first three; the rest manage indexing.
+
 | Tool | Description |
 | --- | --- |
-| `search_code` | Semantic search over indexed code |
-| `search_knowledge` | Semantic search over indexed knowledge (issues, docs) |
-| `lookup_symbol` | Exact-symbol lookup by name — deterministic, no embedding cost |
-| `list_projects` · `add_project` · `update_project` · `remove_project` | Manage project containers |
-| `add_source` · `update_source` · `remove_source` | Manage indexable sources (code repo, issues) |
+| `search_code` | Find code by meaning |
+| `search_knowledge` | Find issues and comments by meaning |
+| `lookup_symbol` | Find a function or class by its exact name |
+| `list_projects` · `add_project` · `update_project` · `remove_project` | Manage projects (a project groups a repository with its issues) |
+| `add_source` · `update_source` · `remove_source` | Manage what a project indexes: a code repository, an issue tracker |
 | `reindex_all` · `reindex_project` · `reindex_source` · `reindex_status` · `cancel_reindex` | Background reindexing |
-| `list_jobs` · `queue_status` · `gc` | Job & maintenance ops |
+| `list_jobs` · `queue_status` · `gc` | Running jobs, and cleaning up leftovers |
 | `status` · `doctor` · `init` | Health check and first-time setup from inside the client |
 | `index_ephemeral` · `drop_ephemeral` | Index a pull request's branch for a while, then drop it |
 | `add_embedding_preset` · `assign_preset` | Choose embedding models |
@@ -121,7 +121,7 @@ scrybe daemon (one per machine)  ──►  LanceDB (embedded)
   `symbol_name`. Unsupported languages fall back to sliding-window chunking.
 - **Hybrid search** — BM25 full-text runs alongside vector search, fused with Reciprocal Rank Fusion
   (on by default). On large indexes the vector side is served by a native quantized ANN index, built and
-  maintained automatically in the background — fast, with recall on par with an exact scan.
+  maintained automatically in the background.
 - **Optional reranking** — post-retrieval re-scoring via a reranking provider (e.g. Voyage `rerank-2.5`);
   set `SCRYBE_RERANK=true`.
 
@@ -203,9 +203,23 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 - **Global install:** exit Claude Code and other MCP clients first, then `scrybe daemon stop --force && npm install -g scrybe-cli@latest`. `--force` is deliberate: a plain `daemon stop` exits non-zero while the daemon finishes an in-flight reindex, which would short-circuit the `&&` and skip the upgrade.
 - **npx users:** new sessions pick up the latest version. Run `scrybe daemon stop` (or `npx scrybe-cli@latest daemon stop`) so the next session starts the new daemon.
 - **Always-on service:** run `scrybe daemon install` again after an upgrade.
-- **Upgrading from 0.x:** see the [1.0.0 release notes](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0). Going back is `npx scrybe-cli@0.56`, which opens the same data directory.
+- **Upgrading from 0.x:** see [below](#what-changed-in-10). Going back is `npx scrybe-cli@0.56`, which opens the same data directory.
 - **Uninstall:** `scrybe uninstall` reverses everything scrybe writes outside the binary (daemon, MCP
   entries, git-hook blocks, DATA_DIR — with timestamped backups), then `npm uninstall -g scrybe-cli`.
+
+### What changed in 1.0
+
+1.0 replaced the earlier Node.js version with a native program. Commands, tool names, settings and the index on disk stayed the same, so no reindex is needed. Stop the old background process before upgrading; the [1.0.0 release notes](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0) have the steps.
+
+Measured on a mini PC (Intel N100, 16 GB, Linux), one or two runs each, so expect different numbers on yours. The runs used the optional code model `jina-embeddings-v2-base-code`, which indexes about 2.4 times slower than the default. A chunk is roughly one function.
+
+| | 0.56 (Node.js) | 1.0 (Rust) |
+| --- | --- | --- |
+| Install size | about 1.8 GB | about 250 MB |
+| Background process, idle, small index | 153 MB | 32 MB |
+| Peak memory, full index of about 7,000 chunks | 1,130 MB | 460 MB |
+| Time for that index | about 3 h 25 min | about 1 h 45 min |
+| Median search on it | 190–270 ms | 75 ms |
 
 ## Documentation
 
