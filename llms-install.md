@@ -155,7 +155,7 @@ Create a fine-grained personal access token at [github.com/settings/tokens?type=
 
 | Symptom | Fix |
 |---|---|
-| `scrybe: command not found` | Check `npm bin -g` is on PATH |
+| `scrybe: command not found` | Check that the `bin` folder under `npm prefix -g` is on PATH (on Windows, the prefix folder itself) |
 | `scrybe: the scrybe-cli-<platform> package is missing` | Reinstall without `--omit=optional` / `--no-optional` |
 | `GLIBC_2.xx not found` on Linux | Needs glibc 2.35+ (Ubuntu 22.04 / Debian 12 or later) |
 | MCP tools don't appear in agent | Reload the host agent after editing the MCP settings file |

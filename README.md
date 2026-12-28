@@ -5,20 +5,17 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/scrybe-cli"><img src="https://img.shields.io/npm/v/scrybe-cli" alt="npm version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-  <a href="https://snyk.io/test/github/siaarzh/scrybe"><img src="https://snyk.io/test/github/siaarzh/scrybe/badge.svg" alt="Known Vulnerabilities"></a>
 </p>
 
-**Self-hosted code memory with semantic search — no API key required, works fully offline.**
+**Let your coding agent search your code and your issue tracker by meaning, on your own machine.**
 
-Index your repos and knowledge sources into a local vector database and search them by natural language — from the CLI or directly inside Claude Code via MCP. A local ONNX embedding model (`Xenova/multilingual-e5-small`, ~120 MB downloaded on first use) is the default; run `scrybe init` to use Voyage AI, OpenAI, or a custom endpoint instead. scrybe is a single native program (written in Rust) with LanceDB built in: no Docker, no separate database.
+scrybe indexes your repositories and their GitHub, GitLab or Forgejo issues, keeps the index up to date as you work, and gives Claude Code, Cursor and other MCP clients tools to search it. You can search from the command line too.
 
-## Why scrybe?
-
-Ask your agent a natural-language question. scrybe returns the right chunks; Grep can't.
-
-> **"How does incremental reindex decide which files changed?"**
->
-> scrybe returns `rust/src/index.rs`, the lines that compare each file's stored hash with its current one to decide what to index again and what to remove. `grep "files changed"` returns 0 hits: the phrase isn't in the code, only the *concept* is. Semantic search bridges that gap.
+- **Private by default.** The embedding model runs on your machine. No account, no API key, and your code never leaves your computer. The model is a one-time download of about 120 MB. You can switch to Voyage AI, OpenAI or your own endpoint if you prefer.
+- **One native program.** scrybe 1.0 is written in Rust, with its database built in. No Docker, no database server.
+- **One index for every client.** All your editors and agents share a single background process, so opening five sessions doesn't load five copies.
+- **Code and issues together.** Ask where something is implemented, or whether anyone has reported it before.
+- **Polite.** Background indexing pauses while other programs need the machine.
 
 ## Quick start
 
@@ -26,28 +23,55 @@ Ask your agent a natural-language question. scrybe returns the right chunks; Gre
 npx scrybe-cli@latest init
 ```
 
-The wizard picks an embedding provider, validates any API key, discovers repos, generates `.scrybeignore`
-files, and auto-registers the MCP server in `~/.claude.json` / `~/.cursor/mcp.json`.
+The wizard sets up the embedding model, finds your repositories, builds the first index and adds scrybe to your MCP client. Restart the client, then ask it something like:
 
-**Requirements:**
+> How does login work in this project?
+>
+> Has anyone reported uploads failing on slow connections?
 
-- Node.js 18 or newer, only to run the small npm launcher.
-- One of these systems; npm installs the matching prebuilt binary on its own (about 250 MB on disk):
-  - Linux x64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later)
-  - Linux arm64 with glibc 2.35 or newer
-  - macOS on Apple silicon or Intel
-  - Windows x64
+**You need** Node.js 18 or newer (only for the small npm launcher), about 250 MB of disk space for the program, and one of these systems:
 
-Don't install with `--omit=optional` or `--no-optional`: the binary comes as an optional dependency, and without it `scrybe` stops with a message naming the missing package.
+| System | Versions |
+| --- | --- |
+| Linux, x64 or arm64 | glibc 2.35 or newer: Ubuntu 22.04, Debian 12 or later |
+| macOS | Apple silicon or Intel |
+| Windows | x64 |
 
-## Claude Code / MCP integration
+npm picks the right prebuilt program for your system as an optional dependency, so don't install with `--omit=optional` or `--no-optional`.
 
-Recommended (global install — fastest cold boot):
+## Why search by meaning?
+
+`grep` is the right tool when you know the exact words. scrybe is for when you don't:
+
+> **"How does incremental reindex decide which files changed?"**
+>
+> In scrybe's own code, `grep "files changed"` finds nothing under `rust/src`, because nobody wrote that phrase. scrybe finds the lines in `rust/src/index.rs` that compare each file's stored hash with its current one.
+
+It works across languages as well: with the default model you can ask in Russian or Chinese and find English code.
+
+## What changed in 1.0
+
+1.0 replaced the earlier Node.js version with a native program. Commands, tool names, settings and the index on disk stayed the same, so upgrading needs no reindex. Measured on one 16 GB Linux machine with the local `jina-embeddings-v2-base-code` model, one or two runs each, so expect different numbers on yours:
+
+| | 0.56 (Node.js) | 1.0 (Rust) |
+| --- | --- | --- |
+| Install size | about 1.8 GB | about 250 MB |
+| Background process, idle, small index | 153 MB | 32 MB |
+| Peak memory, full index of about 7,000 chunks | 1,130 MB | 460 MB |
+| Time for that index | 12,400 s | 6,200 s |
+| Median search on it | 190–270 ms | 75 ms |
+
+Coming from 0.x? Read the [upgrade steps](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0) first.
+
+## Connect an MCP client
+
+`scrybe init` does this for you. To do it by hand, install scrybe globally:
 
 ```bash
 npm install -g scrybe-cli
-scrybe daemon install     # optional: keep the daemon running at login (no admin needed)
 ```
+
+and add it to your client's MCP servers (`~/.claude.json` for Claude Code):
 
 ```json
 "scrybe": {
@@ -72,6 +96,9 @@ Prefer no global install? Use `"command": "npx", "args": ["-y", "scrybe-cli@late
 | `add_source` · `update_source` · `remove_source` | Manage indexable sources (code repo, issues) |
 | `reindex_all` · `reindex_project` · `reindex_source` · `reindex_status` · `cancel_reindex` | Background reindexing |
 | `list_jobs` · `queue_status` · `gc` | Job & maintenance ops |
+| `status` · `doctor` · `init` | Health check and first-time setup from inside the client |
+| `index_ephemeral` · `drop_ephemeral` | Index a pull request's branch for a while, then drop it |
+| `add_embedding_preset` · `assign_preset` | Choose embedding models |
 | `list_branches` · `list_pinned_branches` · `pin_branches` · `unpin_branches` | Branch indexing |
 | `set_private_ignore` · `get_private_ignore` · `list_private_ignores` | Per-source ignore rules |
 
@@ -89,7 +116,7 @@ scrybe daemon (one per machine)  ──►  LanceDB (embedded)
                      └── knowledge_{hash}  ← search_knowledge
 ```
 
-- **AST-aware chunking** — Tree-sitter aligns chunk boundaries to real functions/classes/methods
+- **Chunks that follow the code** — Tree-sitter aligns chunk boundaries to real functions/classes/methods
   (TypeScript, TSX, JS, JSX, C#, Vue, Python, Go, Ruby, Rust, Java). Each chunk carries its enclosing
   `symbol_name`. Unsupported languages fall back to sliding-window chunking.
 - **Hybrid search** — BM25 full-text runs alongside vector search, fused with Reciprocal Rank Fusion
@@ -98,12 +125,14 @@ scrybe daemon (one per machine)  ──►  LanceDB (embedded)
 - **Optional reranking** — post-retrieval re-scoring via a reranking provider (e.g. Voyage `rerank-2.5`);
   set `SCRYBE_RERANK=true`.
 
+scrybe is written in Rust and builds on [LanceDB](https://lancedb.com), [Tree-sitter](https://tree-sitter.github.io) and [ONNX Runtime](https://onnxruntime.ai).
+
 Data lives in the OS user data dir (`~/.local/share/scrybe/`, `%LOCALAPPDATA%\scrybe\` on Windows,
 `~/Library/Application Support/scrybe/` on macOS). Tuning knobs: [docs/configuration.md](docs/configuration.md).
 
 ## Knowledge sources
 
-Index non-code sources (GitLab / GitHub issues) into `search_knowledge`, incrementally and cursor-based:
+Issues and their comments from GitHub, GitLab and Forgejo are searched with `search_knowledge`. After the first run only what changed is fetched:
 
 ```bash
 # GitLab
@@ -113,6 +142,10 @@ scrybe source add -P myrepo -S gitlab-issues --type ticket --provider gitlab \
 # GitHub (fine-grained PAT: Issues + Metadata read-only)
 scrybe source add -P myrepo -S github-issues --type ticket --provider github \
   --project owner/repo --token '${SCRYBE_GITHUB_TOKEN}'
+
+# Forgejo
+scrybe source add -P myrepo -S forgejo-issues --type ticket --provider forgejo \
+  --url https://git.example.com --project owner/repo --token '${SCRYBE_FORGEJO_TOKEN}'
 
 scrybe index -P myrepo -S github-issues --full
 ```
@@ -170,7 +203,7 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 - **Global install:** exit Claude Code and other MCP clients first, then `scrybe daemon stop --force && npm install -g scrybe-cli@latest`. `--force` is deliberate: a plain `daemon stop` exits non-zero while the daemon finishes an in-flight reindex, which would short-circuit the `&&` and skip the upgrade.
 - **npx users:** new sessions pick up the latest version. Run `scrybe daemon stop` (or `npx scrybe-cli@latest daemon stop`) so the next session starts the new daemon.
 - **Always-on service:** run `scrybe daemon install` again after an upgrade.
-- **Upgrading from 0.x:** see the 1.0.0 entry in [CHANGELOG.md](CHANGELOG.md). Going back is `npx scrybe-cli@0.56`, which opens the same data directory.
+- **Upgrading from 0.x:** see the [1.0.0 release notes](https://github.com/siaarzh/scrybe/releases/tag/v1.0.0). Going back is `npx scrybe-cli@0.56`, which opens the same data directory.
 - **Uninstall:** `scrybe uninstall` reverses everything scrybe writes outside the binary (daemon, MCP
   entries, git-hook blocks, DATA_DIR — with timestamped backups), then `npm uninstall -g scrybe-cli`.
 
@@ -183,6 +216,7 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 | [MCP reference](docs/mcp-reference.md) | All tools, parameters, return values, error types |
 | [Configuration](docs/configuration.md) | All env vars by category |
 | [Daemon](docs/daemon.md) | Background daemon, HTTP API, pinned branches, autostart |
+| [Search guard](docs/search-toll.md) | The Claude Code plugin's hook that steers issue searches to scrybe |
 | [Troubleshooting](docs/troubleshooting.md) | Windows AV exclusions, Linux npm prefix, MCP repair |
 
 ## Known limitations
@@ -193,7 +227,7 @@ Architecture, autostart, and pinned branches: [docs/daemon.md](docs/daemon.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source and running the tests.
+scrybe is a Rust project; everything is under `rust/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source and running the tests.
 
 ## License
 

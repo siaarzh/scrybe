@@ -9,15 +9,11 @@ scrybe --version
 
 You need Node.js 18 or newer for the npm launcher, and Linux x64 or arm64 (glibc 2.35+, e.g. Ubuntu 22.04 or Debian 12), macOS (Apple silicon or Intel) or Windows x64. npm installs the prebuilt binary for your system as an optional dependency, so don't pass `--omit=optional`. To build from source instead, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-## 2. Configure embedding
+## 2. Choose an embedding model (optional)
 
-Copy `.env.example` to `.env` and set your embedding API key:
+Out of the box scrybe uses a local model: no API key, and no network access after a one-time download of about 120 MB. `scrybe init` is the easy way to change that, and it also covers steps 3 to 7 below.
 
-```env
-EMBEDDING_API_KEY=your-key-here
-```
-
-By default this uses OpenAI. To use Voyage AI (recommended — code-optimized, free for first 200M tokens):
+To set a hosted provider by hand, put its key in the `.env` file in scrybe's data directory (`scrybe doctor` shows where that is). For Voyage AI, whose `voyage-code-3` model is trained on code:
 
 ```env
 EMBEDDING_API_KEY=pa-...
@@ -38,12 +34,13 @@ scrybe project add --id myrepo --desc "My frontend"
 scrybe source add -P myrepo -S code \
   --type code --root /absolute/path/to/repo --languages ts,vue
 
-# Optionally add a GitLab issues source
+# Optionally add an issues source (GitLab here; GitHub and Forgejo work the same way)
 scrybe source add -P myrepo -S gitlab-issues \
   --type ticket \
-  --gitlab-url https://gitlab.example.com \
-  --gitlab-project-id 42 \
-  --gitlab-token glpat-...
+  --provider gitlab \
+  --url https://gitlab.example.com \
+  --project 42 \
+  --token '${SCRYBE_GITLAB_TOKEN}'
 ```
 
 ## 4. (Optional) Add a `.scrybeignore`
@@ -76,7 +73,7 @@ After the initial full index, use `--incremental` for day-to-day resyncs — it 
 
 ```bash
 # Search code
-scrybe search -P myrepo "authentication login flow"
+scrybe search code -P myrepo "authentication login flow"
 
 # Search knowledge (issues, etc.)
 scrybe search knowledge -P myrepo "password reset broken"
@@ -116,7 +113,7 @@ If you prefer to configure scrybe entirely from within Claude Code (no terminal)
    ```json
    { "code_provider": "voyage", "code_api_key": "<your key>" }
    ```
-4. **`reindex_status`** — poll progress using the `job_id` returned by `init`. If the local model hasn't been downloaded before, the task `phase` will start at `"downloading-model"` with a `percent` field (0–100) showing download progress. This is a one-time ~130 MB download. Phases then progress through `"scanning"` → `"embedding"` → `"done"`.
+4. **`reindex_status`** — poll progress using the `job_id` returned by `init`. If the local model hasn't been downloaded before, the task `phase` will start at `"downloading-model"` with a `percent` field (0–100) showing download progress. This is a one-time ~120 MB download. Phases then progress through `"scanning"` → `"embedding"` → `"done"`.
 5. After `phase: "done"`, call `status` once more to confirm setup is complete.
 
 If setup was completed while the daemon was unavailable (the 3-tool degraded state), no action is needed — the tool surface upgrades itself to the full toolset automatically once the daemon is ready, within a bounded window (a few minutes; see `SCRYBE_MCP_LISTCHANGED_POLL_CEILING_MS` in the configuration reference). If the session has been sitting idle longer than that, the next tool call you make still picks up the change.
