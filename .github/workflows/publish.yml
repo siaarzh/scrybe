@@ -154,7 +154,7 @@ jobs:
 
       - name: The reused run's npm packages
         if: needs.reuse.outputs.run_id != ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: npm-tarballs
           path: ${{ runner.temp }}/tarballs
@@ -163,7 +163,7 @@ jobs:
 
       - name: The reused run's archives
         if: needs.reuse.outputs.run_id != ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: scrybe-rs-*
           path: ${{ runner.temp }}/archives
@@ -173,14 +173,14 @@ jobs:
 
       - name: This run's npm packages
         if: needs.reuse.outputs.run_id == ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: npm-tarballs
           path: ${{ runner.temp }}/tarballs
 
       - name: This run's archives
         if: needs.reuse.outputs.run_id == ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: scrybe-rs-*
           path: ${{ runner.temp }}/archives
