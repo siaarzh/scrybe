@@ -961,7 +961,8 @@ mod tests {
 
     #[test]
     fn a_refused_port_counts_as_never_reached() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Below every ephemeral range, so a test running beside this one can't be handed it.
+        let port = 1;
         assert!(matches!(http(port, "GET", "/health", "", "", Duration::from_secs(1)), Err(HttpError::Connect(_))));
         assert_eq!(health(port, Duration::from_secs(1)), Health::Down);
     }
