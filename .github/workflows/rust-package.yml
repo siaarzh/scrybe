@@ -723,7 +723,8 @@ jobs:
           echo "$OUT" | grep -q "args.ts" || { echo "search in the default data directory did not find args.ts"; exit 1; }
 
   windows-upgrade:
-    # Upgrades a global 0.56 install to the packed 1.0 while 0.56's server runs, and again after stopping it first.
+    # Upgrades a global 0.56 install to the packed 1.0 after stopping 0.56's server, and again while it runs.
+    # Windows won't rename a folder in use, so with the server running npm may refuse, if 0.56 stays intact.
     needs: npm-packages
     if: ${{ !cancelled() && needs.npm-packages.result == 'success' }}
     strategy:
@@ -731,8 +732,6 @@ jobs:
         stop_first: [false, true]
       fail-fast: false
     runs-on: windows-latest
-    # Only the stop-first order has to work; the other is measured.
-    continue-on-error: ${{ !matrix.stop_first }}
     timeout-minutes: 30
     defaults:
       run:
@@ -759,8 +758,8 @@ jobs:
           npm install -g --no-audit --no-fund scrybe-cli@0.56.0
           echo "before: $(scrybe --version)"
           scrybe daemon start > "$T/daemon.log" 2>&1 &
-          UP=no
-          for i in $(seq 60); do curl -fsS "http://127.0.0.1:$SCRYBE_DAEMON_PORT/health" > /dev/null 2>&1 && { UP=yes; break; }; sleep 2; done
+          answers() { for i in $(seq "$1"); do curl -fsS "http://127.0.0.1:$SCRYBE_DAEMON_PORT/health" > /dev/null 2>&1 && { echo yes; return; }; sleep 2; done; echo no; }
+          UP="$(answers 60)"
           echo "0.56 server answering: $UP"
           [ "$UP" = yes ] || { cat "$T/daemon.log"; exit 1; }
           STOPPED_FIRST="not asked"
@@ -773,10 +772,24 @@ jobs:
           cat "$T/install.log"
           BUSY="$(grep -o -E 'EBUSY|EPERM|EACCES' "$T/install.log" | sort -u | tr '\n' ' ')"
           GOT="$(scrybe --version 2>&1 | tr -d '\r' | tail -1)"
+          STILL_UP="$(answers 1)"
           scrybe daemon stop; STOP=$?
+          REFUSED=no RESTARTED="not tried"
+          if [ "${{ matrix.stop_first }}" = false ] && [ "$INSTALL" != 0 ] && [ "$GOT" = 0.56.0 ] \
+            && grep -qE "EBUSY: resource busy or locked, rename '[^']*node_modules.scrybe-cli' ->" "$T/install.log"; then
+            GONE=no
+            for i in $(seq 15); do [ "$(answers 1)" = no ] && { GONE=yes; break; }; done
+            scrybe daemon start > "$T/daemon-again.log" 2>&1 &
+            RESTARTED="$(answers 60)"
+            [ "$RESTARTED" = yes ] || cat "$T/daemon-again.log"
+            scrybe daemon stop; STOP_AGAIN=$?
+            [ "$STILL_UP $STOP $GONE $RESTARTED $STOP_AGAIN" = "yes 0 yes yes 0" ] && REFUSED=yes
+          fi
           set -e
-          VERDICT="stop first: ${{ matrix.stop_first }} ($STOPPED_FIRST) | npm install -g exit $INSTALL${BUSY:+, said $BUSY}| scrybe --version: $GOT (want $WANT) | daemon stop after: exit $STOP"
-          if [ "$INSTALL" = 0 ] && [ "$GOT" = "$WANT" ]; then VERDICT="UPGRADED: $VERDICT"; else VERDICT="NOT UPGRADED: $VERDICT"; fi
+          VERDICT="stop first: ${{ matrix.stop_first }} ($STOPPED_FIRST) | npm install -g exit $INSTALL${BUSY:+, said $BUSY}| scrybe --version: $GOT (want $WANT) | server up after: $STILL_UP | daemon stop after: exit $STOP | 0.56 server starts again: $RESTARTED"
+          if [ "$INSTALL" = 0 ] && [ "$GOT" = "$WANT" ]; then VERDICT="UPGRADED: $VERDICT"
+          elif [ "$REFUSED" = yes ]; then VERDICT="REFUSED, 0.56 INTACT: $VERDICT"
+          else VERDICT="NOT UPGRADED: $VERDICT"; fi
           echo "$VERDICT"
           echo "**windows-upgrade:** $VERDICT" >> "$GITHUB_STEP_SUMMARY"
-          case "$VERDICT" in UPGRADED*) ;; *) exit 1 ;; esac
+          case "$VERDICT" in UPGRADED* | REFUSED*) ;; *) exit 1 ;; esac
